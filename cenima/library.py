@@ -130,9 +130,18 @@ class MediaStore:
     def retry(self, identity=None):
         with self.connect() as db:
             if identity:
-                db.execute("UPDATE jobs SET status='pending',error='',progress='' WHERE id=? AND status IN ('failed','cancelled')", (identity,))
+                changed = db.execute(
+                    "UPDATE jobs SET status='pending',error='',progress='Queued for retry',updated=? "
+                    "WHERE id=? AND status IN ('failed','cancelled')",
+                    (time.time(), identity),
+                ).rowcount
             else:
-                db.execute("UPDATE jobs SET status='pending',error='',progress='' WHERE status IN ('failed','cancelled')")
+                changed = db.execute(
+                    "UPDATE jobs SET status='pending',error='',progress='Queued for retry',updated=? "
+                    "WHERE status IN ('failed','cancelled')",
+                    (time.time(),),
+                ).rowcount
+        return changed
 
     def complete(self, job, path):
         path = Path(path).resolve()

@@ -6,6 +6,7 @@ from rich.console import Console
 
 from cenima.cli import CinemaCLI
 from cenima.models import NavigationOutcome, PlaybackOutcome
+from cenima.picker import PickerAction
 
 
 class NavigationTests(unittest.IsolatedAsyncioTestCase):
@@ -46,6 +47,30 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.cli.handle_season_episodes({'url': 'season'}), NavigationOutcome.BACK)
         self.cli.prompt_next_episode.assert_not_awaited()
         self.assertEqual(self.cli.run_fzf_objects.call_args.kwargs['initial_index'], 1)
+
+    async def test_episode_list_download_shortcut_queues_highlighted_episode(self):
+        episodes = [{'episode_number': '1', 'url': 'one'}, {'episode_number': '2', 'url': 'two'}]
+        season = {'url': 'season', 'season_number': 1}
+        self.cli._load_with_retry = AsyncMock(return_value=episodes)
+        self.cli.run_fzf_objects = Mock(side_effect=[PickerAction('download', episodes[1], 1), None])
+        self.cli.download_items = AsyncMock()
+
+        self.assertEqual(await self.cli.handle_season_episodes(season), NavigationOutcome.BACK)
+
+        self.cli.download_items.assert_awaited_once_with([episodes[1]], season)
+        self.assertEqual(self.cli.run_fzf_objects.call_args_list[0].kwargs['shortcuts'],
+                         {'d': 'download', 'm': 'batch-download'})
+
+    async def test_episode_list_batch_shortcut_opens_episode_selector(self):
+        episodes = [{'episode_number': '1', 'url': 'one'}]
+        season = {'url': 'season', 'season_number': 1}
+        self.cli._load_with_retry = AsyncMock(return_value=episodes)
+        self.cli.run_fzf_objects = Mock(side_effect=[PickerAction('batch-download', episodes[0], 0), None])
+        self.cli.download_episode_batch = AsyncMock()
+
+        self.assertEqual(await self.cli.handle_season_episodes(season), NavigationOutcome.BACK)
+
+        self.cli.download_episode_batch.assert_awaited_once_with(episodes, season)
 
     async def test_search_outcome_propagates_through_multiple_seasons(self):
         seasons = [{'url': 'one'}, {'url': 'two'}]

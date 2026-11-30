@@ -80,6 +80,30 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         cli.history.update_progress.assert_not_called()
         self.assertEqual(cli.run_fzf.call_args.kwargs['title'], 'Queued in background')
 
+    async def test_episode_batch_queues_only_selected_episodes(self):
+        cli = object.__new__(CinemaCLI)
+        cli.run_fzf = Mock(return_value=[0, 2])
+        cli._format_episode_label = Mock(side_effect=lambda episode: episode['url'])
+        cli.download_items = AsyncMock()
+        episodes = [{'url': 'e1'}, {'url': 'e2'}, {'url': 'e3'}]
+        season = {'season_number': 1}
+
+        await cli.download_episode_batch(episodes, season)
+
+        cli.download_items.assert_awaited_once_with([episodes[0], episodes[2]], season)
+        self.assertTrue(cli.run_fzf.call_args.kwargs['multi'])
+        self.assertEqual(cli.run_fzf.call_args.kwargs['shortcuts'], {'a': 'toggle-all'})
+
+    async def test_episode_batch_cancel_does_not_queue(self):
+        cli = object.__new__(CinemaCLI)
+        cli.run_fzf = Mock(return_value=None)
+        cli._format_episode_label = Mock(return_value='Episode')
+        cli.download_items = AsyncMock()
+
+        await cli.download_episode_batch([{'url': 'e1'}], {'season_number': 1})
+
+        cli.download_items.assert_not_awaited()
+
 
 @unittest.skipUnless(importlib.util.find_spec('yt_dlp') and shutil.which('ffmpeg'),
                      'Requires optional yt-dlp and ffmpeg')
@@ -204,6 +228,21 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
         result.path.write_bytes(b'changed')
         with self.assertRaisesRegex(DownloadError, 'has changed'):
             await download_stream(self.stream('/clip.mp4'), out, 'Film', 'https://catalog.test/one')
+
+    async def test_explicit_retry_preserves_changed_file_and_downloads_clean_copy(self):
+        out = self.root / 'retry-changed'
+        result = await download_stream(self.stream('/clip.mp4'), out, 'Film', 'https://catalog.test/one')
+        result.path.write_bytes(b'user changed media')
+
+        retried = await download_stream(
+            self.stream('/clip.mp4'), out, 'Film', 'https://catalog.test/one',
+            recover_existing=True,
+        )
+
+        recovered = list(partial_root(out, 'Film').joinpath('recovered').glob('*-Film.mp4'))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0].read_bytes(), b'user changed media')
+        self.assertEqual(retried.path.read_bytes(), (self.root / 'clip.mp4').read_bytes())
 
     @unittest.skipUnless(shutil.which('aria2c'), 'Requires optional aria2c')
     async def test_real_aria2_direct_transfer_uses_the_header_preserving_proxy(self):

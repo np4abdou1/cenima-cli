@@ -16,6 +16,7 @@ class RetryUiTests(unittest.TestCase):
         self.cli._breadcrumbs = ['Home', 'Downloads']
         self.cli._media_store = Mock()
         self.cli._download_worker = Mock()
+        self.cli._download_worker.retry.return_value = True
         self.job = {'id': 'one', 'download_title': 'Show S01E06', 'status': 'failed',
                     'error': 'HTTP Error 403: Forbidden', 'progress': ''}
         self.cli._media_store.jobs.return_value = [self.job]
@@ -30,8 +31,7 @@ class RetryUiTests(unittest.TestCase):
             self.cli.show_live_downloads()
         self.assertEqual(self.cli.run_fzf.call_args.args[0], ['Retry item', 'View error', 'Back'])
         self.assertEqual(self.cli.run_fzf.call_args.kwargs['shortcuts'], {'r': 0})
-        self.cli._media_store.retry.assert_called_once_with('one')
-        self.cli._download_worker.start.assert_called_once()
+        self.cli._download_worker.retry.assert_called_once_with('one')
 
     def test_r_on_highlighted_job_retries_directly_without_opening_details(self):
         self.cli.run_fzf = Mock()
@@ -39,15 +39,13 @@ class RetryUiTests(unittest.TestCase):
             picker.return_value.pick.side_effect = [PickerAction('retry', self.job), None]
             self.cli.show_live_downloads()
         self.cli.run_fzf.assert_not_called()
-        self.cli._media_store.retry.assert_called_once_with('one')
-        self.cli._download_worker.start.assert_called_once()
+        self.cli._download_worker.retry.assert_called_once_with('one')
 
     def test_retry_checks_current_state_and_never_requeues_active_or_completed_jobs(self):
         for status in ('running', 'pending', 'completed', 'delegated'):
             self.job['status'] = status
             self.assertFalse(self.cli._retry_download('one'))
-        self.cli._media_store.retry.assert_not_called()
-        self.cli._download_worker.start.assert_not_called()
+        self.cli._download_worker.retry.assert_not_called()
 
     def test_actions_use_latest_status_after_picker_refresh(self):
         completed = dict(self.job, status='completed', error='')
@@ -57,7 +55,7 @@ class RetryUiTests(unittest.TestCase):
             picker.return_value.pick.side_effect = [self.job, None]
             self.cli.show_live_downloads()
         self.assertEqual(self.cli.run_fzf.call_args.args[0], ['Back'])
-        self.cli._media_store.retry.assert_not_called()
+        self.cli._download_worker.retry.assert_not_called()
 
     def test_live_downloads_supply_refresh_and_retry_to_picker(self):
         with patch('cenima.cli.RichPicker') as picker:
@@ -116,4 +114,4 @@ class RetryUiTests(unittest.TestCase):
             picker.return_value.pick.side_effect = [self.job, None]
             self.cli.show_live_downloads()
         self.assertEqual(self.cli.run_fzf.call_args.kwargs['title'], 'Transfer failure')
-        self.cli._media_store.retry.assert_called_once_with('one')
+        self.cli._download_worker.retry.assert_called_once_with('one')

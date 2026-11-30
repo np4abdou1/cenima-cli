@@ -40,6 +40,14 @@ class PickerLifecycleTests(unittest.TestCase):
         with patch('cenima.picker.read_key', side_effect=keys):
             self.assertEqual(self.menu.pick(['alpha', 'beta', 'gamma'], str, multi=True), [0, 1])
 
+    def test_multi_select_shortcut_toggles_all_visible_items(self):
+        with patch('cenima.picker.read_key', side_effect=['a', '\r']):
+            self.assertEqual(
+                self.menu.pick(['alpha', 'beta', 'gamma'], str, multi=True,
+                               shortcuts={'a': 'toggle-all'}),
+                [0, 1, 2],
+            )
+
     def test_filter_treats_brackets_and_shortcut_letters_as_text(self):
         with patch('cenima.picker.read_key', side_effect=['/', '[', 'r', '\r']):
             self.assertEqual(self.menu.pick(['[r]', 'other'], str, shortcuts={'r': 1}), 0)
@@ -126,3 +134,12 @@ class SettingsRoundtripTests(unittest.TestCase):
             config.subtitle_language = ''
             self.assertTrue(config.save())
             self.assertEqual(cli.Config().subtitle_language, '')
+
+    def test_download_concurrency_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(cli, 'CONFIG_DIR', Path(directory)), patch.object(
+            cli, 'CONFIG_FILE', Path(directory) / 'config.json'
+        ):
+            config = cli.Config()
+            config.download_concurrency = 3
+            self.assertTrue(config.save())
+            self.assertEqual(cli.Config().download_concurrency, 3)

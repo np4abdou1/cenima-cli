@@ -154,6 +154,7 @@ class Config:
         self.download_dir = str(Path.home() / "Downloads" / "cenima-cli")
         self.download_quality = "best"
         self.download_speed = "unlimited"
+        self.download_concurrency = 1
         self.subtitle_language = "ar"
         self.notifications = False
         self.user_name = ""
@@ -185,6 +186,10 @@ class Config:
                 self.download_dir = data.get("download_dir") or self.download_dir
                 self.download_quality = data.get("download_quality") or "best"
                 self.download_speed = data.get("download_speed") or "unlimited"
+                concurrency = data.get("download_concurrency", 1)
+                self.download_concurrency = (concurrency if isinstance(concurrency, int)
+                                             and not isinstance(concurrency, bool)
+                                             and 1 <= concurrency <= 3 else 1)
                 language = data.get("subtitle_language", "ar")
                 self.subtitle_language = language if isinstance(language, str) else "ar"
                 self.notifications = bool(data.get("notifications", False))
@@ -227,6 +232,7 @@ class Config:
             "download_dir": self.download_dir,
             "download_quality": self.download_quality,
             "download_speed": self.download_speed,
+            "download_concurrency": self.download_concurrency,
             "subtitle_language": self.subtitle_language,
             "notifications": self.notifications,
             "user_name": self.user_name,
@@ -285,7 +291,8 @@ class CinemaCLI:
             self._download_worker = DownloadWorker(
                 self.media_store, TopCinemaScraper,
                 notifications_enabled=bool(getattr(self.config, 'notifications', False)),
-                notify=notify)
+                notify=notify,
+                max_concurrent=getattr(self.config, 'download_concurrency', 1))
         return self._download_worker
 
     @property
@@ -443,8 +450,16 @@ class CinemaCLI:
                 if initial_index:
                     position = max(0, min(initial_index, len(items) - 1)) + 1
                     cmd.append(f"--bind=load:pos({position})")
+                expected_shortcuts = {
+                    key: action for key, action in (shortcuts or {}).items()
+                    if action != 'toggle-all'
+                }
                 if shortcuts:
-                    cmd.append("--expect=" + ",".join(shortcuts))
+                    if expected_shortcuts:
+                        cmd.append("--expect=" + ",".join(expected_shortcuts))
+                    for key, action in shortcuts.items():
+                        if multi and action == 'toggle-all':
+                            cmd.append(f"--bind={key}:toggle-all")
 
                 def to_plain(text_str: str) -> str:
                     try:
@@ -501,7 +516,7 @@ class CinemaCLI:
 
                 if proc.returncode == 0 and out.strip():
                     lines = out.splitlines()
-                    pressed = lines.pop(0) if shortcuts else ""
+                    pressed = lines.pop(0) if expected_shortcuts else ""
                     indices = []
                     for selected_line in lines:
                         match = re.match(r"^(\d+)\.", selected_line)
@@ -509,8 +524,8 @@ class CinemaCLI:
                             idx = int(match.group(1)) - 1
                             if 0 <= idx < len(items):
                                 indices.append(idx)
-                    if pressed in (shortcuts or {}):
-                        action = shortcuts[pressed]
+                    if pressed in expected_shortcuts:
+                        action = expected_shortcuts[pressed]
                         if isinstance(action, int):
                             return action
                         index = indices[0] if indices else None
@@ -884,6 +899,17 @@ class CinemaCLI:
                     selected_speed = self.run_fzf(speed_options, title='Download speed limit')
                     if selected_speed is not None:
                         self.config.download_speed = speed_values[selected_speed]
+                    concurrency_values = [1, 2, 3]
+                    selected_concurrency = self.run_fzf(
+                        ['1 download (recommended)', '2 downloads', '3 downloads'],
+                        title='Simultaneous downloads',
+                        subtitle='Higher values share your connection and use more CPU and disk bandwidth',
+                        initial_index=max(0, min(2, getattr(self.config, 'download_concurrency', 1) - 1)),
+                    )
+                    if selected_concurrency is not None:
+                        self.config.download_concurrency = concurrency_values[selected_concurrency]
+                        if hasattr(self, '_download_worker'):
+                            self._download_worker.max_concurrent = self.config.download_concurrency
                     if not self.config.save():
                         raise OSError('Could not save download preferences.')
                 elif choice == 3:
@@ -1021,8 +1047,10 @@ class CinemaCLI:
             )
             if choice in (None, 3):
                 return
-            if choice in (1, 2):
-                self.download_worker.start(retry_failed=choice == 2)
+            if choice == 1:
+                self.download_worker.start()
+            elif choice == 2:
+                self.download_worker.retry()
             elif jobs:
                 self.show_live_downloads()
             elif choice == 0:
@@ -1031,9 +1059,7 @@ class CinemaCLI:
     def _retry_download(self, identity):
         latest = next((job for job in self.media_store.jobs() if job['id'] == identity), None)
         if latest and latest['status'] in ('failed', 'cancelled'):
-            self.media_store.retry(identity)
-            self.download_worker.start()
-            return True
+            return self.download_worker.retry(identity)
         return False
 
     def show_live_downloads(self):
@@ -1606,35 +1632,23 @@ class CinemaCLI:
         )
 
         while True:
-            action = self.run_fzf(
-                ["Play an episode", "Download episodes", "Back"],
-                title=season_label,
-            )
-            if action in (None, 2):
-                return NavigationOutcome.BACK
-            if action == 1:
-                formatted = [self._format_episode_label(ep) for ep in episodes]
-                chosen = self.run_fzf(
-                    formatted,
-                    prompt="⬇️ Download ❯ ",
-                    title="Download episodes",
-                    subtitle="Tab toggles an episode (in fzf) · Enter confirms · Esc back",
-                    multi=True,
-                )
-                if chosen:
-                    await self.download_items([episodes[i] for i in chosen], selected_season)
-                continue
-
             selected = self.run_fzf_objects(
                 episodes,
                 self._format_episode_label,
                 prompt="🎬 Episode ❯ ",
                 title=escape(f"{self.current_show_title} — {season_label}"),
-                header=f"{len(episodes)} episodes · Esc: back",
+                header=f"{len(episodes)} episodes · Enter: play · d: download · m: multi-select · Esc: back",
                 initial_index=self.current_episode_index,
+                shortcuts={'d': 'download', 'm': 'batch-download'},
             )
             if selected is None:
                 return NavigationOutcome.BACK
+            if isinstance(selected, PickerAction):
+                if selected.action == 'download' and selected.item is not None:
+                    await self.download_items([selected.item], selected_season)
+                elif selected.action == 'batch-download':
+                    await self.download_episode_batch(episodes, selected_season)
+                continue
 
             self.current_episode_index = episodes.index(selected)
             while True:
@@ -1680,9 +1694,29 @@ class CinemaCLI:
             if self.run_fzf(["Retry playback", "Back to Episodes"], title="Playback unavailable") != 0:
                 return PlaybackOutcome.CANCELLED
 
+    async def download_episode_batch(self, episodes, season):
+        """Let the user choose episodes without assuming the whole season."""
+        formatted = [self._format_episode_label(episode) for episode in episodes]
+        chosen = self.run_fzf(
+            formatted,
+            prompt="⬇️ Episodes ❯ ",
+            title="Batch download episodes",
+            subtitle="Tab: toggle episode · a: select/clear all · Enter: queue · Esc: back",
+            multi=True,
+            shortcuts={'a': 'toggle-all'},
+        )
+        if not chosen:
+            return
+        await self.download_items([episodes[index] for index in chosen], season)
+
     async def download_items(self, items, season=None):
+        await self._queue_download_entries([(item, season) for item in items])
+
+    async def _queue_download_entries(self, entries):
         from .download import check_download_tools, media_title
         from .managers import detected_managers
+        if not entries:
+            return
         try:
             check_download_tools()
         except RuntimeError as exc:
@@ -1696,9 +1730,8 @@ class CinemaCLI:
             if choice is None:
                 return
             manager = managers[choice]
-
         directory = str(Path(getattr(self.config, 'download_dir', None) or (Path.home() / 'Downloads' / 'cenima-cli')).expanduser())
-        for item in items:
+        for item, season in entries:
             ep_num = self._normalize_episode_number(item.get('episode_number') or item.get('display_number')) if season else None
             title = media_title(
                 self.current_show_title,

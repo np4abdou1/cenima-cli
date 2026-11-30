@@ -257,6 +257,13 @@ class RichPicker:
                 if not filter_mode:
                     if ch in shortcuts:
                         action = shortcuts[ch]
+                        if multi and action == "toggle-all":
+                            visible = set(indices)
+                            if visible and visible.issubset(marked):
+                                marked.difference_update(visible)
+                            else:
+                                marked.update(visible)
+                            continue
                         if isinstance(action, int):
                             return action
                         index = indices[selected] if indices else None

@@ -157,6 +157,36 @@ class WorkerTests(StoreTests):
         self.assertEqual({j['status'] for j in self.store.jobs()}, {'completed', 'failed'})
         self.assertIn('403', next(j for j in self.store.jobs() if j['status'] == 'failed')['error'])
 
+    def test_configured_downloads_run_concurrently(self):
+        for index in range(3):
+            self.store.enqueue({**self.metadata,
+                                'catalog_url': f'https://catalog.test/{index}',
+                                'download_title': f'Episode {index}'}, self.root)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        async def transfer(scraper, item, directory, title, progress):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            await asyncio.sleep(0.1)
+            path = Path(directory) / (title + '.mp4')
+            path.write_bytes(b'completed')
+            with lock:
+                active -= 1
+            return DownloadResult(path)
+
+        with patch('cenima.worker.download_catalog_item', side_effect=transfer):
+            worker = DownloadWorker(self.store, lambda: object(), max_concurrent=2)
+            try:
+                worker.start()
+                self.wait_for(lambda: all(j['status'] == 'completed' for j in self.store.jobs()))
+            finally:
+                worker.shutdown()
+        self.assertEqual(peak, 2)
+
     def test_retry_of_cancelled_queued_item_does_not_repeat_old_cancellation(self):
         identity = self.store.enqueue(self.metadata, self.root)
         async def transfer(scraper, item, directory, title, progress):
@@ -172,6 +202,35 @@ class WorkerTests(StoreTests):
                 self.wait_for(lambda: self.store.jobs()[0]['status'] == 'completed')
             finally:
                 worker.shutdown()
+
+    def test_failed_item_can_retry_while_other_download_keeps_worker_alive(self):
+        first = self.store.enqueue(self.metadata, self.root)
+        self.store.enqueue({**self.metadata, 'catalog_url': 'https://catalog.test/two',
+                            'download_title': 'Second'}, self.root)
+        first_attempts = 0
+
+        async def transfer(scraper, item, directory, title, progress):
+            nonlocal first_attempts
+            if title == self.metadata['download_title']:
+                first_attempts += 1
+                if first_attempts == 1:
+                    raise DownloadError('temporary failure')
+            else:
+                await asyncio.sleep(0.3)
+            path = Path(directory) / (title + '.mp4')
+            path.write_bytes(b'completed')
+            return DownloadResult(path)
+
+        with patch('cenima.worker.download_catalog_item', side_effect=transfer):
+            worker = DownloadWorker(self.store, lambda: object(), max_concurrent=2)
+            try:
+                worker.start()
+                self.wait_for(lambda: next(j for j in self.store.jobs() if j['id'] == first)['status'] == 'failed')
+                self.assertTrue(worker.retry(first))
+                self.wait_for(lambda: all(j['status'] == 'completed' for j in self.store.jobs()))
+            finally:
+                worker.shutdown()
+        self.assertEqual(first_attempts, 2)
 
 
 class ResumeTests(unittest.IsolatedAsyncioTestCase):
