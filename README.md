@@ -27,6 +27,7 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 - Resume watching and recent watch history
 - Managed offline library and Watch Later
 - Built-in yt-dlp downloads, optional aria2c, and guarded IDM handoff
+- Episode shortcuts for play, single download, and selective batch download; configurable 1–3 concurrent transfers
 - Direct/HLS proxy with headers and range-aware resume
 - FFprobe and disk-space completion safeguards
 - Arabic and Unicode filename preservation

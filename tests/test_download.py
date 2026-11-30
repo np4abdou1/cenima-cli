@@ -80,6 +80,30 @@ class BatchTests(unittest.IsolatedAsyncioTestCase):
         cli.history.update_progress.assert_not_called()
         self.assertEqual(cli.run_fzf.call_args.kwargs['title'], 'Queued in background')
 
+    async def test_episode_batch_queues_only_selected_episodes(self):
+        cli = object.__new__(CinemaCLI)
+        cli.run_fzf = Mock(return_value=[0, 2])
+        cli._format_episode_label = Mock(side_effect=lambda episode: episode['url'])
+        cli.download_items = AsyncMock()
+        episodes = [{'url': 'e1'}, {'url': 'e2'}, {'url': 'e3'}]
+        season = {'season_number': 1}
+
+        await cli.download_episode_batch(episodes, season)
+
+        cli.download_items.assert_awaited_once_with([episodes[0], episodes[2]], season)
+        self.assertTrue(cli.run_fzf.call_args.kwargs['multi'])
+        self.assertEqual(cli.run_fzf.call_args.kwargs['shortcuts'], {'a': 'toggle-all'})
+
+    async def test_episode_batch_cancel_does_not_queue(self):
+        cli = object.__new__(CinemaCLI)
+        cli.run_fzf = Mock(return_value=None)
+        cli._format_episode_label = Mock(return_value='Episode')
+        cli.download_items = AsyncMock()
+
+        await cli.download_episode_batch([{'url': 'e1'}], {'season_number': 1})
+
+        cli.download_items.assert_not_awaited()
+
 
 @unittest.skipUnless(importlib.util.find_spec('yt_dlp') and shutil.which('ffmpeg'),
                      'Requires optional yt-dlp and ffmpeg')
