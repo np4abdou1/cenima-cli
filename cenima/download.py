@@ -11,6 +11,7 @@ import sys
 import signal
 import subprocess
 import json
+import time
 from collections import deque
 from typing import Optional
 from urllib.parse import urlsplit
@@ -107,7 +108,7 @@ class DownloadResult:
 
 
 async def download_stream(url, directory, title, catalog_url, on_progress=None, *, stall_timeout=90, manager='builtin',
-                          quality='best', speed='unlimited'):
+                          quality='best', speed='unlimited', recover_existing=False):
     """Reject concurrent writers to the same catalog item, across processes."""
     directory = Path(directory).expanduser().resolve()
     lock_dir = partial_root(directory, title)
@@ -136,7 +137,7 @@ async def download_stream(url, directory, title, catalog_url, on_progress=None, 
             temporary.write_text(json.dumps(state), encoding='utf-8')
             temporary.replace(owner)
             result = await _download_stream(url, directory, title, catalog_url, on_progress, stall_timeout, manager,
-                                            quality, speed)
+                                            quality, speed, recover_existing)
             completed = {'name': result.path.name, 'bytes': result.path.stat().st_size}
             if result.integrity:
                 completed.update(result.integrity)
@@ -153,7 +154,7 @@ async def download_stream(url, directory, title, catalog_url, on_progress=None, 
 
 
 async def _download_stream(url, directory, title, catalog_url, on_progress=None, stall_timeout=90, manager='builtin',
-                           quality='best', speed='unlimited'):
+                           quality='best', speed='unlimited', recover_existing=False):
     """Delegate transfer/fragment resume to yt-dlp; never rename partials ourselves.
 
     A hidden catalog identity protects a clean output name. Each upstream resource gets
@@ -176,15 +177,30 @@ async def _download_stream(url, directory, title, catalog_url, on_progress=None,
     for ext in ("mp4", "mkv", "webm", "m4v", "ts", "mov"):
         path = directory / (stem + "." + ext)
         if path.is_file() and path.stat().st_size:
-            state = json.loads(owner_path.read_text(encoding='utf-8'))
+            try:
+                state = json.loads(owner_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                state = {}
             expected = state.get('completed') or {}
-            if expected.get('name') != path.name or expected.get('bytes') != path.stat().st_size:
+            matches = expected.get('name') == path.name and expected.get('bytes') == path.stat().st_size
+            if not matches and not recover_existing:
                 raise DownloadError('Existing file is unverified or has changed. Move it before downloading again.')
-            from .transfer_safety import validate_media
-            await validate_media(path, expected_size=path.stat().st_size,
-                                 expected_duration=expected.get('duration') or 0,
-                                 expected_hash=expected.get('sha256'))
-            return DownloadResult(path, skipped=True)
+            if matches:
+                from .transfer_safety import validate_media
+                try:
+                    await validate_media(path, expected_size=path.stat().st_size,
+                                         expected_duration=expected.get('duration') or 0,
+                                         expected_hash=expected.get('sha256'))
+                    return DownloadResult(path, skipped=True)
+                except Exception:
+                    if not recover_existing:
+                        raise
+            recovery = partial_root(directory, title) / 'recovered'
+            recovery.mkdir(parents=True, exist_ok=True)
+            preserved = recovery / f'{time.time_ns()}-{path.name}'
+            path.replace(preserved)
+            if on_progress:
+                on_progress('Preserved conflicting file; starting a clean retry')
     resource = urlsplit(str(url))
     # Include the query: it may select different bytes/quality, not just a token.
     # Only a hash is persisted. Cross-URL resume needs upstream validators.
@@ -351,7 +367,8 @@ async def download_catalog_item(scraper, item, directory, title, on_progress=Non
                 attempts += 1
                 return await download_stream(video, directory, title, item["url"], on_progress, manager=manager,
                                              quality=item.get('quality') or 'best',
-                                             speed=item.get('speed') or 'unlimited')
+                                             speed=item.get('speed') or 'unlimited',
+                                             recover_existing=bool(item.get('recover_existing')))
             except Exception as exc:
                 failures.append(redact_reason(f"{server.get('name', 'Server')}: {exc}"))
                 from .diagnostics import log_event

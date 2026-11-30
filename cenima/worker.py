@@ -111,7 +111,8 @@ class DownloadWorker:
                 scraper,
                 {'url': job['catalog_url'], 'manager': job.get('manager') or 'builtin',
                  'quality': job.get('quality') or 'best',
-                 'speed': job.get('speed') or 'unlimited'},
+                 'speed': job.get('speed') or 'unlimited',
+                 'recover_existing': job.get('progress') == 'Queued for retry'},
                 job['directory'], job['download_title'], update,
             )
             if result.path is None:
@@ -126,6 +127,7 @@ class DownloadWorker:
             raise
         except Exception as exc:
             self.store.status(job['id'], 'failed', redact_reason(str(exc)))
+            self.store.progress(job['id'], 'Failed · press Enter to view details or r to retry')
         finally:
             self._batch_processed = True
             self._batch_notified = False

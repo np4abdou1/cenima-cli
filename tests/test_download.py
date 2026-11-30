@@ -229,6 +229,21 @@ class DownloadIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(DownloadError, 'has changed'):
             await download_stream(self.stream('/clip.mp4'), out, 'Film', 'https://catalog.test/one')
 
+    async def test_explicit_retry_preserves_changed_file_and_downloads_clean_copy(self):
+        out = self.root / 'retry-changed'
+        result = await download_stream(self.stream('/clip.mp4'), out, 'Film', 'https://catalog.test/one')
+        result.path.write_bytes(b'user changed media')
+
+        retried = await download_stream(
+            self.stream('/clip.mp4'), out, 'Film', 'https://catalog.test/one',
+            recover_existing=True,
+        )
+
+        recovered = list(partial_root(out, 'Film').joinpath('recovered').glob('*-Film.mp4'))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0].read_bytes(), b'user changed media')
+        self.assertEqual(retried.path.read_bytes(), (self.root / 'clip.mp4').read_bytes())
+
     @unittest.skipUnless(shutil.which('aria2c'), 'Requires optional aria2c')
     async def test_real_aria2_direct_transfer_uses_the_header_preserving_proxy(self):
         result = await download_stream(self.stream('/range.mp4'), self.root / 'aria2',
