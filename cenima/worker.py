@@ -33,6 +33,18 @@ class DownloadWorker:
             self.thread = threading.Thread(target=self._main, daemon=True, name='cenima-downloads')
             self.thread.start()
 
+    def retry(self, identity=None):
+        """Atomically requeue failed work and ensure a worker is available."""
+        changed = self.store.retry(identity)
+        if not changed:
+            return False
+        if identity is None:
+            self.cancelled.clear()
+        else:
+            self.cancelled.discard(identity)
+        self.start()
+        return True
+
     def _main(self):
         try:
             asyncio.run(self._run())

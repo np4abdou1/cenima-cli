@@ -82,3 +82,15 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(self.store.media()[0]['available'])
         self.assertEqual(self.store.media()[0]['show_title'], 'Yaga')
         self.assertEqual(self.store.jobs()[0]['download_title'], 'Yaga S01E06')
+
+    def test_retry_transition_is_atomic_and_persists_across_store_restart(self):
+        identity = self.store.enqueue(self.metadata, self.root)
+        self.store.status(identity, 'failed', 'temporary provider error')
+
+        self.assertEqual(self.store.retry(identity), 1)
+        restarted = MediaStore(self.root / 'state.sqlite3')
+        job = restarted.jobs()[0]
+        self.assertEqual(job['status'], 'pending')
+        self.assertEqual(job['error'], '')
+        self.assertEqual(job['progress'], 'Queued for retry')
+        self.assertEqual(restarted.retry(identity), 0)

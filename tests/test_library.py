@@ -203,6 +203,35 @@ class WorkerTests(StoreTests):
             finally:
                 worker.shutdown()
 
+    def test_failed_item_can_retry_while_other_download_keeps_worker_alive(self):
+        first = self.store.enqueue(self.metadata, self.root)
+        self.store.enqueue({**self.metadata, 'catalog_url': 'https://catalog.test/two',
+                            'download_title': 'Second'}, self.root)
+        first_attempts = 0
+
+        async def transfer(scraper, item, directory, title, progress):
+            nonlocal first_attempts
+            if title == self.metadata['download_title']:
+                first_attempts += 1
+                if first_attempts == 1:
+                    raise DownloadError('temporary failure')
+            else:
+                await asyncio.sleep(0.3)
+            path = Path(directory) / (title + '.mp4')
+            path.write_bytes(b'completed')
+            return DownloadResult(path)
+
+        with patch('cenima.worker.download_catalog_item', side_effect=transfer):
+            worker = DownloadWorker(self.store, lambda: object(), max_concurrent=2)
+            try:
+                worker.start()
+                self.wait_for(lambda: next(j for j in self.store.jobs() if j['id'] == first)['status'] == 'failed')
+                self.assertTrue(worker.retry(first))
+                self.wait_for(lambda: all(j['status'] == 'completed' for j in self.store.jobs()))
+            finally:
+                worker.shutdown()
+        self.assertEqual(first_attempts, 2)
+
 
 class ResumeTests(unittest.IsolatedAsyncioTestCase):
     async def test_quick_resume_resolves_saved_episode_without_search(self):

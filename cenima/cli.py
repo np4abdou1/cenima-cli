@@ -1047,8 +1047,10 @@ class CinemaCLI:
             )
             if choice in (None, 3):
                 return
-            if choice in (1, 2):
-                self.download_worker.start(retry_failed=choice == 2)
+            if choice == 1:
+                self.download_worker.start()
+            elif choice == 2:
+                self.download_worker.retry()
             elif jobs:
                 self.show_live_downloads()
             elif choice == 0:
@@ -1057,9 +1059,7 @@ class CinemaCLI:
     def _retry_download(self, identity):
         latest = next((job for job in self.media_store.jobs() if job['id'] == identity), None)
         if latest and latest['status'] in ('failed', 'cancelled'):
-            self.media_store.retry(identity)
-            self.download_worker.start()
-            return True
+            return self.download_worker.retry(identity)
         return False
 
     def show_live_downloads(self):
