@@ -8,6 +8,7 @@ from .setup_tools import TOOLS, install_command, installed, manual_steps, refres
 
 MENU = (
     ('/browse', 'Find something to watch', 'Top rated, Netflix, movies, series, anime'),
+    ('/collections', 'Movie collections', 'Every film of a series together, in order'),
     ('/continue', 'Continue watching', 'Your latest title, or its next episode'),
     ('/last-eps', 'Latest episodes', 'Newly added to the site'),
     ('/last-mv', 'Latest movies', 'Newly added to the site'),
@@ -38,12 +39,17 @@ KEYS = (
     ('PgUp PgDn', 'Move one page'),
     ('Ctrl+O', 'More actions for the selected episode or library item'),
     ('d', 'Download the selected episode'),
+    ('w', 'Mark the selected episode as watched, or not watched'),
     ('m', 'Choose several episodes to download; Tab marks one, a marks all'),
+    ('F6 F7', 'In the player: mark where an intro starts and ends. Later episodes skip it'),
+    ('F5', 'In the player: skip the intro now, or go back after a skip'),
 )
+COLLECTIONS = '/movies-collections/'
 CATEGORIES = (
     ('⭐ Top rated movies', '/top-rating-imdb/'),
     ('⭐ Top rated series', '/top-rating-imdb-series/'),
     ('🎬 Movies', '/category/افلام-اجنبي-8/'),
+    ('🎞 Movie collections', COLLECTIONS),
     ('📺 Series', '/category/مسلسلات-اجنبي/'),
     ('🔴 Netflix movies', '/netflix-movies/'),
     ('🔴 Netflix series', '/netflix-series/?cat=7'),
@@ -104,24 +110,132 @@ class GuideScreens:
             if choice is None:
                 return
             index = choice
-            name, path = CATEGORIES[choice]
-            page = await self._load_with_retry(f'Loading {name[2:].strip()}', cli.scraper.get_category, path,
-                                               empty_message='This list is empty right now.')
-            if not page:
-                continue
-            position = {'next': page['next']}
-
-            def load(known):
-                from .search import new_titles
-                fresh = []
-                while position['next'] and not fresh:
-                    following = cli.scraper.get_category(position['next'])
-                    position['next'] = following['next']
-                    fresh = new_titles(following['results'], known)
-                return fresh, bool(position['next'])
-            outcome = await self._browse_titles(page['results'], bool(page['next']), name, load, 'Esc: back to the lists')
-            if outcome == cli.NavigationOutcome.SEARCH:
+            if await self._show_category(*CATEGORIES[choice], 'Esc: back to the lists') == cli.NavigationOutcome.SEARCH:
                 return
+
+    async def _show_category(self, name, path, back):
+        from . import cli
+
+        def fetch(address):
+            site = cli.scraper
+            return (site.get_collections if path == COLLECTIONS else site.get_category)(address)
+        page = await self._load_with_retry(f'Loading {name[2:].strip()}', fetch, path,
+                                           empty_message='This list is empty right now.')
+        if not page:
+            return None
+        position = {'next': page['next']}
+
+        def load(known):
+            from .search import new_titles
+            fresh = []
+            while position['next'] and not fresh:
+                following = fetch(position['next'])
+                position['next'] = following['next']
+                fresh = new_titles(following['results'], known)
+            return fresh, bool(position['next'])
+        return await self._browse_titles(page['results'], bool(page['next']), name, load, back)
+
+    async def show_collections(self):
+        await self._show_category('🎞 Movie collections', COLLECTIONS, 'Esc: back to search')
+
+    async def _open_collection(self, collection):
+        from . import cli
+        movies = await self._load_with_retry(f"Loading {collection['title']}", cli.scraper.get_collection,
+                                             collection['url'], empty_message='This collection is empty right now.')
+        if not movies:
+            return cli.NavigationOutcome.BACK
+
+        def label(movie):
+            watched = self._is_watched({'show_title': movie['title'], 'show_url': movie['url']})
+            return self._result_label(movie) + (' [green]✓ Watched[/]' if watched else '')
+        return await self._browse_titles(movies, False, f"🎞 {collection['title']}", None,
+                                         'Esc: back to collections', label)
+
+    # --- Watched marks and intros ---
+
+    def _is_watched(self, entry):
+        saved = self.history.get_progress(
+            entry['show_title'], entry.get('season_number'), entry.get('episode_number'),
+            show_url=entry.get('show_url'), season_part=entry.get('season_part'),
+            content_type=entry.get('content_type', 'movie'))
+        return bool(saved and (saved.status == 'completed' or saved.progress_pct >= 85))
+
+    def _episode_entry(self, episode, season):
+        return {
+            'show_title': self.current_show_title, 'show_url': getattr(self, 'current_show_url', None),
+            'content_type': 'series', 'season_number': season.get('season_number'),
+            'season_part': season.get('season_part'), 'season_label': season.get('display_label'),
+            'episode_number': self._normalize_episode_number(
+                episode.get('episode_number') or episode.get('display_number')),
+            'episode_url': episode.get('url')}
+
+    def mark_episodes(self, episodes, season, watched):
+        entries = [self._episode_entry(episode, season) for episode in episodes]
+        try:
+            self.history.set_watched(entries, watched)
+            recent = self.history.get_recent_history(limit=5000)
+        except (OSError, ValueError) as exc:
+            self.run_fzf(['Back'], title='The watched mark could not be saved', subtitle=escape(str(exc)))
+            return
+        if watched and recent:
+            self.next_up.remember(recent[0], season, self.current_episodes)
+        else:
+            self.next_up.keep_only(recent)
+
+    def _choose_marks(self, episode, season):
+        """Mark one episode, everything up to it, or the whole season."""
+        episodes = self.current_episodes
+        until = episodes[:episodes.index(episode) + 1]
+        number = self._normalize_episode_number(episode.get('episode_number') or episode.get('display_number'))
+        watched = self._is_watched(self._episode_entry(episode, season))
+        rows = [(f"Episode {number}: {'not watched' if watched else 'watched'}", [episode], not watched),
+                (f'Episodes up to {number}: watched', until, True),
+                (f'Whole season: watched ({len(episodes)} episodes)', episodes, True),
+                ('Whole season: not watched', episodes, False)]
+        choice = self.run_fzf([label for label, _, _ in rows] + ['Back'], title='Mark as',
+                              subtitle='Not watched also forgets the saved position')
+        if choice is not None and choice < len(rows):
+            self.mark_episodes(rows[choice][1], season, rows[choice][2])
+
+    @property
+    def intros(self):
+        if not hasattr(self, '_intros'):
+            from . import cli
+            from .intro import IntroStore
+            self._intros = IntroStore(cli.CONFIG_DIR / 'intros.json')
+        return self._intros
+
+    def _intro_summary(self):
+        from .intro import MODES, clock
+        saved = self.intros.get(getattr(self, 'current_show_url', None))
+        return f"{clock(saved['start'])} to {clock(saved['end'])} · {MODES[saved['mode']].lower()}" if saved else 'not set'
+
+    def edit_intro(self):
+        """The intro of the current show: when to skip it, and its times."""
+        from .intro import MODES, parse_span
+        url = self.current_show_url
+        while True:
+            saved = self.intros.get(url)
+            modes = list(MODES) if saved else []
+            rows = [f'Skip it: {MODES[mode]}' + ('  ✓' if mode == saved['mode'] else '') for mode in modes]
+            actions = ['Type the times'] + (['Forget this intro'] if saved else []) + ['Back']
+            choice = self.run_fzf(
+                rows + actions, title=f'Intro of {escape(self.current_show_title)}', subtitle=self._intro_summary(),
+                details=self._wrapped('Easiest: while watching, press F6 where the intro starts and F7 where it ends. '
+                                      'If the intro starts at a different time in each episode, choose F5.'))
+            if choice is None or choice == len(rows + actions) - 1:
+                return
+            try:
+                if choice < len(modes):
+                    self.intros.save(url, saved['start'], saved['end'], modes[choice])
+                elif actions[choice - len(modes)] == 'Forget this intro':
+                    self.intros.forget(url)
+                else:
+                    text = self.ask_text('Start and end, like 0:45-2:15')
+                    if text:
+                        self.intros.save(url, *parse_span(text), saved['mode'] if saved else 'auto')
+            except (OSError, ValueError) as exc:
+                self.run_fzf(['Back'], title='The intro was not saved', subtitle=escape(str(exc)))
 
     # --- Checking and installing programs ---
 

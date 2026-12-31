@@ -94,6 +94,7 @@ PREFERENCES = {
     'preferred_server': Preference('auto', _choice(*SERVERS)),
     'auto_server': Preference(True, _flag),
     'autoplay_next': Preference(False, _flag),
+    'skip_intro': Preference(True, _flag),
     # Player
     'fullscreen': Preference(False, _flag),
     'hwdec': Preference(False, _flag),

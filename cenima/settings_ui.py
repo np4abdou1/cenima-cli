@@ -114,6 +114,7 @@ class SettingsScreens:
                          'Used first when several servers offer the quality you want'),
             self._toggle('Change server automatically', 'auto_server'),
             self._toggle('Play the next episode automatically', 'autoplay_next'),
+            self._toggle('Skip intros you have marked', 'skip_intro'),
         ]
 
     def _player_rows(self):

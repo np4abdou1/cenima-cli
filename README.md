@@ -27,6 +27,9 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 - `/browse` for top rated, Netflix, movies, series, Asian and anime lists, and `/menu` for every action
 - Rating, year, length, genres and cast above each title
 - The next episode offered on the home screen after you finish one
+- Movie collections, such as every Jumanji film together, in release order
+- Mark an episode, a whole season or a movie as watched
+- Mark a show's intro once and later episodes skip it
 - A short setup on first run that can install missing programs after asking
 - Choose the quality for streaming and downloads, with file sizes where the server lists them
 - Automatic change to the next server, continuing at the same position
@@ -147,6 +150,7 @@ returns while in a menu. Inside text fields, `b` remains ordinary text.
 | --- | --- | --- |
 | `/menu` | `/m` | Every action in one list |
 | `/browse` | `/b` | Top rated, Netflix, movies, series, Asian and anime |
+| `/collections` | | Movie series, such as all Jumanji films |
 | `/history` | `/h` | Recent watch history |
 | `/continue` | `/c` | Continue the latest title, or its next episode |
 | `/1` `/2` `/3` | | Continue a title listed on the home screen |
@@ -183,6 +187,16 @@ When a server fails, the next working one starts by itself. A video closed befor
 end can continue at the same position in another quality or on another server. Quality
 cannot be changed while the video is still playing. File hosts that only offer browser
 downloads are not listed.
+
+## Watched marks and intros
+
+In an episode list, `w` marks the selected episode as watched or not watched. `Ctrl+O`
+also marks every episode up to it, or the whole season. A movie has the same action on its page.
+
+To skip an intro, press `F6` in the player where it starts and `F7` where it ends. Later
+episodes of that show skip it, and `F5` goes back if you want to see it. When an intro starts
+at a different time in each episode, choose **Only when I press F5** under `Ctrl+O` → **Skip
+intro**; `F5` then jumps ahead by the intro's length. Keys you have bound in mpv yourself are kept.
 
 ## Downloads
 
@@ -225,6 +239,7 @@ State is stored in:
 - `~/.config/cenima-cli/searches.json`
 - `~/.config/cenima-cli/watch_later.json`
 - `~/.config/cenima-cli/next_up.json`
+- `~/.config/cenima-cli/intros.json`
 - `~/.config/cenima-cli/media.sqlite3`
 - `~/.config/cenima-cli/logs/cenima.log`
 

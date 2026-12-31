@@ -93,6 +93,7 @@ class MpvIpcClient:
                 raise
         self._buf = b""
         self._request_id = 0
+        self.messages: List[List[str]] = []  # script-message calls made by keys in the player
 
     def _read_line(self) -> Optional[bytes]:
         deadline = time.time() + 2.0
@@ -128,7 +129,9 @@ class MpvIpcClient:
                 resp = json.loads(line.decode("utf-8", "replace"))
             except (ValueError, UnicodeDecodeError):
                 continue
-            if resp.get("request_id") == req_id:
+            if resp.get("event") == "client-message":
+                self.messages.append(resp.get("args") or [])
+            elif resp.get("request_id") == req_id:
                 return resp
         return None
 
@@ -400,6 +403,7 @@ class MpvWatcher(threading.Thread):
         super().__init__(daemon=True, name="mpv-watcher")
         self.socket_path = socket_path
         self.state = MpvState()
+        self.companion = None  # Follows playback: connected(), position() and message()
         self._poll_interval = poll_interval
         self._stop_event = threading.Event()
 
@@ -419,6 +423,7 @@ class MpvWatcher(threading.Thread):
         if client is None:
             return
         try:
+            self._tell('connected', client)
             while not self._stop_event.is_set():
                 for prop, attr in PROPERTY_MAP.items():
                     if self._stop_event.is_set():
@@ -429,12 +434,25 @@ class MpvWatcher(threading.Thread):
                         value = None
                     if value is not None:
                         setattr(self.state, attr, value)
+                        if prop == "time-pos":
+                            self._tell('position', client, value)
+                while client.messages:
+                    self._tell('message', client, client.messages.pop(0))
                 self._stop_event.wait(self._poll_interval)
         finally:
             try:
                 client.close()
             except Exception:
                 pass
+
+    def _tell(self, event, *args):
+        if self.companion is None:
+            return
+        try:
+            getattr(self.companion, event)(*args)
+        except Exception:
+            # Extras must never end the tracking that saves the watched position.
+            logger.warning("Player extra failed", exc_info=True)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -449,6 +467,7 @@ def run_mpv_monitored(
     headers: Optional[Dict[str, str]] = None,
     subtitle_language: Optional[str] = None,
     local_file: bool = False,
+    companion=None,
 ) -> Tuple[int, MpvState]:
     """Launch mpv with IPC monitoring enabled and return exit code and final MpvState."""
     import subprocess
@@ -528,6 +547,7 @@ def run_mpv_monitored(
     # VidTube servers enforce TLS browser fingerprint checks; route through local StreamProxy
     proxy = None
     watcher = MpvWatcher(sock_path, poll_interval=0.5)
+    watcher.companion = companion
     proc = None
     try:
         extra_headers = any(key not in ('referer', 'user-agent') for key in lower_headers)

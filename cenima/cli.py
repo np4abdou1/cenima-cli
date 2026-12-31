@@ -641,7 +641,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             '/t': '/last-mv', '/trending': '/last-mv',
             '/theme': '/theme', '/v': '/version', '/help': '/help',
             '/f': '/folder', '/folder': '/folder',
-            '/m': '/menu', '/b': '/browse', '/version': '/version', '/?': '/help',
+            '/m': '/menu', '/b': '/browse', '/collection': '/collections', '/version': '/version', '/?': '/help',
         }
         cmd = command_aliases.get(cmd, cmd)
 
@@ -703,6 +703,9 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             return True
         elif cmd == "/browse":
             await self.show_browse()
+            return True
+        elif cmd == "/collections":
+            await self.show_collections()
             return True
         elif cmd == "/setup":
             self.show_setup()
@@ -1558,6 +1561,10 @@ class CinemaCLI(SettingsScreens, GuideScreens):
     def _result_label(item):
         if item.get('load_more'):
             return "[dim]⤓ Load more results…[/]"
+        if item['type'] == 'collection':
+            count, rating = item.get('count'), (item.get('metadata') or {}).get('rating')
+            return (f"🎞 {escape(item['title'])}" + (f" [dim]· {count} movies[/]" if count else "")
+                    + (f" [gold1]★{rating}[/]" if rating else ""))
         icon, color = {'movie': ('🎬', 'blue'), 'series': ('📺', 'magenta')}.get(item['type'], ('🎌', 'cyan'))
         metadata = item.get('metadata') or {}
         year = metadata.get('year')
@@ -1582,14 +1589,14 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         title = f'🔍 Results for "{query}"' if found.exact else f'🔍 No exact match for "{query}" · similar titles'
         return await self._browse_titles(found.results, found.more, title, load, 'Esc: back to search')
 
-    async def _browse_titles(self, results, more, title, load, back):
+    async def _browse_titles(self, results, more, title, load, back, label=None):
         """A list of titles that can grow; ``load(known)`` returns (new titles, more to come)."""
         results, index = list(results), 0
         while True:
             entries = results + ([{'load_more': True}] if more else [])
             count = f"{len(results)} {'title' if len(results) == 1 else 'titles'}"
             selected = self.run_fzf_objects(
-                entries, self._result_label, prompt="🎯 Select ❯ ",
+                entries, label or self._result_label, prompt="🎯 Select ❯ ",
                 title=escape(title),
                 header=f"{count} · Enter: open · {back}",
                 initial_index=index,
@@ -1605,7 +1612,9 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 results += fresh
                 continue
             index = next(i for i, item in enumerate(entries) if item is selected)
-            if await self.show_details_flow(selected) == NavigationOutcome.SEARCH:
+            is_collection = selected.get('type') == 'collection'
+            if await (self._open_collection if is_collection else self.show_details_flow)(selected) \
+                    == NavigationOutcome.SEARCH:
                 return NavigationOutcome.SEARCH
 
     @staticmethod
@@ -1657,6 +1666,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         index = 0
         while True:
             saved = getattr(self, 'watch_later', None) and self.watch_later.contains(watch_item)
+            mark = {'show_title': title, 'show_url': url, 'content_type': 'movie'}
+            watched = self._is_watched(mark)
             action = self.run_fzf(
                 [
                     f"Play · {quality_label(self._preference('stream_quality'))}",
@@ -1665,12 +1676,14 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                     f"Download · {quality_label(self._preference('download_quality'))}",
                     "Download with another quality",
                     "Remove from Watch Later" if saved else "Add to Watch Later",
+                    "Mark as not watched" if watched else "Mark as watched",
                     "Open page in browser",
                     "Back",
                 ],
-                title=escape(title), initial_index=index, details=self._title_facts(),
+                title=escape(title) + ("  ✓ Watched" if watched else ""), initial_index=index,
+                details=self._title_facts(),
             )
-            if action in (None, 7):
+            if action in (None, 8):
                 return NavigationOutcome.BACK
             index = action
             if action in (0, 1, 2):
@@ -1680,6 +1693,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             elif action == 4:
                 await self.download_items([details], pick_quality=True)
             elif action == 6:
+                self.history.set_watched([mark], not watched)
+            elif action == 7:
                 self.open_in_browser(url)
             elif saved:
                 self.watch_later.remove(watch_item)
@@ -1928,10 +1943,10 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 lambda episode: self._format_episode_label(episode) + badge(episode),
                 prompt="🎬 Episode ❯ ",
                 title=escape(f"{self.current_show_title} — {season_label}"),
-                header=f"{len(episodes)} episodes · Enter: play · Ctrl+O: quality and more · d: download · "
-                       "m: multi-select · Esc: back",
+                header=f"{len(episodes)} episodes · Enter: play · Ctrl+O: quality and more · w: watched · "
+                       "d: download · m: multi-select · Esc: back",
                 initial_index=self.current_episode_index,
-                shortcuts={'d': 'download', 'm': 'batch-download', 'ctrl-o': 'options'},
+                shortcuts={'d': 'download', 'm': 'batch-download', 'w': 'watched', 'ctrl-o': 'options'},
                 details=self._title_facts(),
             )
             if selected is None:
@@ -1942,6 +1957,10 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                     await self.download_episode_batch(episodes, selected_season)
                 elif selected.action == 'download' and selected.item is not None:
                     await self.download_items([selected.item], selected_season)
+                elif selected.action == 'watched' and selected.item is not None:
+                    self.current_episode_index = episodes.index(selected.item)
+                    self.mark_episodes([selected.item], selected_season,
+                                       not self._is_watched(self._episode_entry(selected.item, selected_season)))
                 if selected.action != 'options' or selected.item is None:
                     continue
                 selected = selected.item
@@ -1979,12 +1998,18 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 "Choose server",
                 f"Download · {quality_label(self._preference('download_quality'))}",
                 "Download with another quality",
+                "Mark as watched or not watched",
+                f"Skip intro · {self._intro_summary()}",
                 "Open page in browser",
                 "Back",
             ],
             title=escape(f"{self.current_show_title} · Episode {number}"),
         )
         if choice == 5:
+            self._choose_marks(episode, season)
+        elif choice == 6:
+            self.edit_intro()
+        elif choice == 7:
             self.open_in_browser(episode.get('url'))
         if choice in (3, 4):
             await self.download_items([episode], season, **({'pick_quality': True} if choice == 4 else {}))
@@ -2329,6 +2354,13 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         playing, self._now_playing = getattr(self, '_now_playing', ''), ''
         self.banner()
         self.log("🎬", escape(f"Playing {title}" + (f" · {playing}" if playing else "")), f"bold {theme['primary']}")
+        companion, show_url = None, getattr(self, "current_show_url", None)
+        if ep_num is not None and show_url:
+            from .intro import IntroSkipper
+            companion = IntroSkipper(self.intros, show_url, self._preference('skip_intro'))
+            if self.intros.empty:
+                self.log("⏭", "In the player: F6 where the intro starts, F7 where it ends. Later episodes skip it.")
+                playing = " · ".join(part for part in (playing, "F6 / F7: mark the intro") if part)
         extra_args = player_args(self.config, local_file)
         if playing:
             extra_args.insert(0, f"--osd-playing-msg={playing}")
@@ -2341,6 +2373,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             subtitle_language=getattr(self.config, "subtitle_language", "ar"),
             local_file=local_file,
             extra_args=extra_args,
+            companion=companion,
         )
 
         if mpv_state and mpv_state.time_pos:

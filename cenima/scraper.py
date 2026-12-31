@@ -88,6 +88,12 @@ def clean_show_title(title: str) -> str:
     cleaned = re.sub(r'\s+', ' ', cleaned).strip(' .-_:')
     return cleaned
 
+def collection_name(title: str) -> str:
+    """'سلسلة افلام جومانجي Jumanji مترجمة' -> 'Jumanji'; terminals cannot draw the Arabic part well."""
+    text = re.sub(r"[\u0600-\u06ff]+", "\n", title or "")
+    names = [clean_text(part).strip(" -–:|") for part in text.split("\n")]
+    return max((name for name in names if re.search("[A-Za-z]", name)), key=len, default="") or clean_text(title)
+
 def parse_episode_number(ep_str: str) -> float:
     if not ep_str:
         return 99999.0
@@ -615,6 +621,40 @@ class TopCinemaScraper:
 
     def get_category(self, path: str) -> Dict:
         """One page of a catalogue list as {"results": [...], "next": path or None}."""
+        listing, following = self._listing(path)
+        return {"results": self._search_results(listing.select(".Small--Box")), "next": following}
+
+    def get_collections(self, path: str) -> Dict:
+        """One page of movie series, such as every Jumanji film together."""
+        listing, following = self._listing(path)
+        results = []
+        for card in listing.select(".Small--Box"):
+            item = self._parse_search_result(card)
+            if item:
+                number = card.select_one(".Collection")
+                count = re.search(r"\d+", number.get_text()) if number else None
+                results.append({**item, "type": "collection", "title": collection_name(item["title"]),
+                                "count": int(count.group()) if count else None})
+        return {"results": results, "next": following}
+
+    def get_collection(self, url: str) -> List[Dict]:
+        """The movies of one collection, oldest first."""
+        response = self._request("GET", url)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        # A second group on the page only holds unrelated suggestions.
+        group = soup.select_one(".allseasonss") or soup.select_one(".Blocks--List")
+        if group is None:
+            raise ValueError("The collection layout was not recognized.")
+        movies = self._search_results(group.select(".Small--Box"))
+
+        def year(movie):
+            found = re.findall(r"\b(?:19|20)\d\d\b", movie["title"])
+            return int(found[-1]) if found else 9999
+        return sorted(movies, key=year)
+
+    def _listing(self, path: str):
+        """(cards container, path of the next page or None)."""
         response = self._request("GET", self.base_url + quote(path, safe="/?=&%"))
         response.raise_for_status()
         soup = BeautifulSoup(response.text, "html.parser")
@@ -625,9 +665,9 @@ class TopCinemaScraper:
         wanted = str(int(page.group(1)) + 1 if page else 2)
         link = next((a for a in soup.select(".page-numbers a[href], a.page-numbers[href]")
                      if re.search(rf"/page/{wanted}(?:/|$)", urlparse(a["href"]).path)), None)
-        target = urlparse(link["href"]) if link else None
-        return {"results": self._search_results(listing.select(".Small--Box")),
-                "next": unquote(target.path) + (f"?{target.query}" if target.query else "") if target else None}
+        # Past its last page the site still links onward, to empty pages.
+        target = urlparse(link["href"]) if link and listing.select_one(".Small--Box") else None
+        return listing, unquote(target.path) + (f"?{target.query}" if target.query else "") if target else None
 
     def get_latest_movies(self) -> List[Dict]:
         return self._latest_added('movie')

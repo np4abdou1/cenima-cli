@@ -253,6 +253,31 @@ class HistoryManager:
             content_id=content_id,
         )
 
+    def set_watched(self, entries: List[dict], watched: bool = True) -> None:
+        """Mark titles or episodes, given as WatchProgress fields, in one step.
+
+        A saved position is kept in the entry. Unmarking forgets the entry.
+        """
+        now = time.time()
+        with self._transaction():
+            for index, entry in enumerate(entries):
+                key = self.make_key(
+                    entry["show_title"], entry.get("season_number"), entry.get("episode_number"),
+                    show_url=entry.get("show_url"), season_part=entry.get("season_part"),
+                    content_type=entry.get("content_type", "movie"))
+                if not watched:
+                    self._history.pop(key, None)
+                    continue
+                known = self._history.get(key)
+                self._history[key] = WatchProgress(**{
+                    **(known if isinstance(known, dict) else {}), **entry,
+                    "content_id": key if entry.get("show_url") else None,
+                    "status": WatchStatus.COMPLETED, "progress_pct": 100.0,
+                    # The last one given counts as the latest, so its next episode is suggested.
+                    "last_watched": now + index * 0.001,
+                }).model_dump(mode="json")
+            self._write_locked()
+
     def get_season_stats(self, show_title: str, season_number: int,
                          *, show_url=None, season_part=None) -> Tuple[int, List[str]]:
         """Return (watched_count, list_of_watched_episode_numbers) for a season."""

@@ -150,7 +150,7 @@ def test_menu_runs_the_chosen_action_and_every_command_exists(app):
     app.show_library.assert_called_once()
 
     for name in ('show_history_menu', 'show_watch_later', 'show_latest', 'show_download_queue', 'show_browse',
-                 'show_menu', 'show_help'):
+                 'show_menu', 'show_help', 'show_collections'):
         setattr(app, name, AsyncMock())
     for name in ('show_settings', 'theme_selector', 'show_doctor', 'show_setup', 'export_settings', 'import_settings'):
         setattr(app, name, Mock())
@@ -175,6 +175,8 @@ def test_category_pages_follow_the_site_and_keep_their_filter():
     assert first['next'] == '/netflix-series/page/2/?cat=7'
     assert scraper.get_category(first['next'])['next'] is None
     assert scraper._request.call_args.args[1] == SITE + '/netflix-series/page/2/?cat=7'
+    scraper._request = Mock(return_value=listing(following='/x/page/4/'))
+    assert scraper.get_category('/x/page/3/') == {'results': [], 'next': None}
     scraper._request = Mock(return_value=Mock(status_code=200, text='<html></html>'))
     with pytest.raises(ValueError):
         scraper.get_category('/x/')
@@ -188,7 +190,7 @@ def test_browse_loads_more_and_returns_to_the_lists(app):
     screens = answer(app, 'Top rated movies', 'Load more', None, None)
     with patch.object(cli_module, 'scraper', site):
         asyncio.run(app.show_browse())
-    assert [len(screen.items) for screen in screens] == [10, 3, 3, 10]
+    assert [len(screen.items) for screen in screens] == [11, 3, 3, 11]
     assert 'C' in screens[2].items[2]
 
 
