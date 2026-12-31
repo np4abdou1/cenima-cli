@@ -301,9 +301,10 @@ class RichPicker:
 class CustomPrompt:
     """Interactive single-line terminal prompt with non-blocking live cursor pulse."""
     
-    def __init__(self, console: Console, theme: dict):
+    def __init__(self, console: Console, theme: dict, blink: bool = True):
         self.console = console
         self.theme = theme
+        self.blink = blink
 
     def ask(self, prompt_text: str = "❯ ", history: List[str] = None, *, render_frame=None) -> str:
         input_str = ""
@@ -339,7 +340,7 @@ class CustomPrompt:
                 while True:
                     # Handle cursor blinking timer
                     now = time.time()
-                    if now - last_blink >= 0.4:
+                    if self.blink and now - last_blink >= 0.4:
                         cursor_state = not cursor_state
                         last_blink = now
                         live.update(render(cursor_state), refresh=True)

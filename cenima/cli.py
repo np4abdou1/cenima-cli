@@ -14,6 +14,7 @@ import threading
 import time
 import platform
 import urllib.request
+from contextlib import nullcontext
 from difflib import get_close_matches
 from pathlib import Path
 from urllib.parse import unquote
@@ -30,6 +31,7 @@ from .history import HistoryManager
 from .models import WatchStatus, NavigationOutcome, PlaybackOutcome, canonical_content_url, content_identity
 from .mpv import run_mpv_monitored
 from .search import RecentSearches
+from .settings_ui import SettingsScreens
 from .picker import RichPicker, CustomPrompt, PickerAction
 from .accent import get_auto_theme
 from .health import ServerHealthChecker, LIVE, SLOW, OFFLINE
@@ -223,7 +225,7 @@ class Config:
         return theme
 
 
-class CinemaCLI:
+class CinemaCLI(SettingsScreens):
     def __init__(self):
         self.config = Config()
         self.history = HistoryManager()
@@ -368,7 +370,8 @@ class CinemaCLI:
         if getattr(self, "github_stars", None) is None:
             self.github_stars = get_github_stars(allow_network=False)
 
-        rows = [
+        name = self._preference('user_name')
+        rows = ([("Welcome", name, None)] if name else []) + [
             ("Movies", f"{watched_movies} watched", None),
             ("Episodes", f"{watched_eps} watched", None),
             ("Watch Time", f"{hours} hours", None),
@@ -414,9 +417,10 @@ class CinemaCLI:
         compact.extend(Text(row, style='dim', no_wrap=True) for row in command_rows[:slots])
         return Group(*compact)
 
-    def banner(self):
+    def banner(self, reserve=0):
+        """Draw the header, leaving room for ``reserve`` more lines below it."""
         CONSOLE.clear()
-        CONSOLE.print(self._banner_renderable(max(1, CONSOLE.height - 6)))
+        CONSOLE.print(self._banner_renderable(max(1, CONSOLE.height - 6 - reserve)))
         CONSOLE.print('')
 
     def goodbye(self):
@@ -618,26 +622,22 @@ class CinemaCLI:
         }
         cmd = command_aliases.get(cmd, cmd)
 
-        if cmd == "/doctor":
-            from .doctor import run_doctor
-            run_doctor(CONSOLE, self.config)
+        if cmd in ('/1', '/2', '/3'):
+            unfinished = self._continue_watching()
+            position = int(cmd[1]) - 1
+            if position < len(unfinished):
+                await self.resume_progress(unfinished[position])
+            else:
+                self.run_fzf(['Back'], title='Nothing to continue here')
             return True
-        elif cmd == "/export-settings":
-            from .settings_io import write_settings_export
-            path = Path.home() / 'cenima-settings.json'
-            write_settings_export(self.config, path)
-            self.run_fzf(['Back'], title='Settings exported', subtitle=str(path))
+        elif cmd == "/doctor":
+            self.show_doctor()
             return True
-        elif cmd == "/import-settings":
-            path = CustomPrompt(CONSOLE, self.theme).ask("Import settings path ❯ ")
-            if path:
-                try:
-                    from .settings_io import apply_settings, read_settings_import
-                    apply_settings(self.config, read_settings_import(path))
-                    self._sync_worker_preferences()
-                    self.run_fzf(['Back'], title='Settings imported', subtitle='Sensitive credentials are never imported.')
-                except (OSError, ValueError, json.JSONDecodeError) as exc:
-                    self.run_fzf(['Back'], title='Settings import failed', subtitle=str(exc))
+        elif cmd in ("/export-settings", "/import-settings"):
+            try:
+                (self.export_settings if cmd == "/export-settings" else self.import_settings)()
+            except OSError as exc:
+                self.run_fzf(['Back'], title='The file could not be written', subtitle=escape(str(exc)))
             return True
         elif cmd in ('/watch-later', '/watchlater'):
             await self.show_watch_later()
@@ -662,8 +662,7 @@ class CinemaCLI:
             await self.show_history_menu()
             return True
         elif cmd in ('/continue', '/resume'):
-            recent = [p for p in self.history.get_recent_history(limit=100)
-                      if p.time_pos > 0 and p.status != WatchStatus.COMPLETED]
+            recent = self._continue_watching(limit=1)
             if recent:
                 await self.resume_progress(recent[0])
             else:
@@ -682,7 +681,7 @@ class CinemaCLI:
             self.banner()
             CONSOLE.print(f"[bold]cenima-cli[/bold] v{__version__}")
             CONSOLE.print(f"[dim]Author: {__author__} • License: {__license__}[/dim]")
-            input("\nPress Enter to continue...")
+            self._pause()
             return True
         elif cmd == "/back":
             return True
@@ -718,68 +717,82 @@ class CinemaCLI:
                 self.watch_later.remove(selected)
 
     async def show_history_menu(self):
-        self.banner()
-        theme = self.theme
-        history_items = self.history.get_recent_history(limit=30)
-
-        if not history_items:
-            self.log("ℹ️", "No watch history yet", theme['secondary'])
-            input("\nPress Enter to continue...")
-            return
-
-        def fmt_history_item(item):
-            badge = "👁️" if item.status == WatchStatus.COMPLETED or item.progress_pct >= 85 else "⏳" if item.status == WatchStatus.IN_PROGRESS else "📺"
-            title = escape(item.show_title)
-
-            detail = ""
-            if item.season_number or item.episode_number:
-                s_str = f"S{item.season_number}" if item.season_number else ""
-                e_str = f"E{item.episode_number}" if item.episode_number else ""
-                detail = f" — {s_str}{e_str}".strip()
-                if item.episode_title:
-                    detail += f" ({item.episode_title})"
-
-            prog_str = ""
-            if item.duration > 0:
-                pos_fmt = format_seconds(item.time_pos)
-                dur_fmt = format_seconds(item.duration)
-                prog_str = f" [yellow][{int(item.progress_pct)}% · {pos_fmt}/{dur_fmt}][/]"
-            elif item.status == WatchStatus.COMPLETED:
-                prog_str = " [green][Watched][/]"
-
-            return f"{badge} [b]{title}[/]{detail}{prog_str}"
-
-        header = f"📊 {len(history_items)} items in history"
-        selected = self.run_fzf_objects(
-            history_items,
-            fmt_history_item,
-            prompt="🕒 History ❯ ",
-            title="🕒 Recent Watch History",
-            subtitle=header,
-            header=header
-        )
-
-        if selected:
-            options = [
-                f"🔍 Search '{selected.show_title}'",
-                "▶️ Resume if available",
-                "🗑️ Clear Watch History",
-                "⬅️ Back"
-            ]
-            choice_idx = self.run_fzf(
-                options,
-                prompt="❯ ",
-                title=f"🕒 {selected.show_title}",
-                header="Action for selected history item"
+        limit, index = 30, 0
+        while True:
+            items = self.history.get_recent_history(limit=limit + 1)
+            if not items:
+                self.run_fzf(['Back'], title='No watch history yet')
+                return
+            more, items = len(items) > limit, items[:limit]
+            entries = items + ([None] if more else [])
+            choice = self.run_fzf(
+                [self._history_label(item) if item else '[dim]⤓ Show older entries…[/]' for item in entries],
+                prompt="🕒 History ❯ ",
+                title="🕒 Recent Watch History",
+                header="Enter: actions · Esc: back",
+                initial_index=min(index, len(entries) - 1),
             )
-            if choice_idx == 0:
-                await self.search_and_open(selected.show_title)
-            elif choice_idx == 1:
+            if choice is None:
+                return
+            index = choice
+            selected = entries[choice]
+            if selected is None:
+                limit += 100
+                continue
+            action = self.run_fzf(
+                [
+                    "▶️ Watch again" if selected.status == WatchStatus.COMPLETED
+                    else f"▶️ Resume from {format_seconds(selected.time_pos)}",
+                    "🔍 Open the title's page",
+                    "✕ Remove from history",
+                    "🗑️ Clear all watch history",
+                    "Back",
+                ],
+                title=f"🕒 {escape(selected.show_title)}",
+            )
+            if action == 0:
                 await self.resume_progress(selected)
-            elif choice_idx == 2:
-                self.history.clear_history()
-                self.log("✓", "History cleared", theme['primary'])
-                time.sleep(1)
+            elif action == 1:
+                if await self.search_and_open(selected.show_title) == NavigationOutcome.SEARCH:
+                    return
+            elif action == 2:
+                self.history.remove(selected)
+            elif action == 3:
+                self.confirm_clear_history()
+
+    @staticmethod
+    def _history_label(item):
+        watched = item.status == WatchStatus.COMPLETED or item.progress_pct >= COMPLETED_THRESHOLD * 100
+        badge = "👁️" if watched else "⏳" if item.status == WatchStatus.IN_PROGRESS else "📺"
+        detail = ""
+        if item.season_number or item.episode_number:
+            detail = " — " + (f"S{item.season_number}" if item.season_number else "") + (
+                f"E{item.episode_number}" if item.episode_number else "")
+            if item.episode_title:
+                detail += f" ({item.episode_title})"
+        progress = " [green]Watched[/]" if watched else ""
+        if item.duration > 0 and not watched:
+            progress = (f" [yellow]{int(item.progress_pct)}% · {format_seconds(item.time_pos)}"
+                        f"/{format_seconds(item.duration)}[/]")
+        return f"{badge} [b]{escape(item.show_title)}[/]{escape(detail)}{progress}"
+
+    def _continue_watching(self, limit=3):
+        """Latest unfinished item of each title, newest first."""
+        found = {}
+        for item in self.history.get_recent_history(limit=200):
+            key = item.show_title.casefold()
+            if key not in found:
+                # A title whose latest episode is finished has nothing to continue.
+                found[key] = item if item.time_pos > 0 and item.status != WatchStatus.COMPLETED else None
+        return [item for item in found.values() if item is not None][:limit]
+
+    def _continue_lines(self):
+        lines = []
+        for number, item in enumerate(self._continue_watching(), 1):
+            episode = f" · S{item.season_number or '?'}E{item.episode_number}" if item.episode_number else ""
+            lines.append(f"  [bold]/{number}[/] {escape(item.show_title[:50] + episode)} "
+                         f"[dim]{int(item.progress_pct)}% · {format_seconds(item.time_pos)}[/]")
+        return ["[dim]Continue watching[/]"] + lines if lines else []
 
     async def show_latest(self, kind):
         from .download import media_title
@@ -888,87 +901,6 @@ class CinemaCLI:
                 self.config.save()
                 raise
         return result
-
-    def show_settings(self):
-        from .storage import open_media_folder
-        while True:
-            folder = Path(self.config.download_dir).expanduser().resolve()
-            choice = self.run_fzf(
-                [
-                    'Change media folder and consolidate',
-                    'Open media folder',
-                    'Download preferences',
-                    'Subtitle preferences',
-                    'Completion notifications',
-                    'Back',
-                ],
-                title='Settings',
-                subtitle=f'Media folder: {folder}',
-            )
-            if choice in (None, 5):
-                return
-            try:
-                if choice == 1:
-                    open_media_folder(folder)
-                elif choice == 2:
-                    self._edit_download_preferences()
-                elif choice == 3:
-                    languages = ['Arabic', 'English', 'French', 'German', 'No preference']
-                    values = ['ar', 'en', 'fr', 'de', '']
-                    selected = self.run_fzf(languages, title='Preferred subtitle language')
-                    if selected is not None:
-                        self.config.subtitle_language = values[selected]
-                        if not self.config.save():
-                            raise OSError('Could not save subtitle preference.')
-                elif choice == 4:
-                    selected = self.run_fzf(
-                        ['Enable completion notifications', 'Disable completion notifications'],
-                        title='Completion notifications',
-                    )
-                    if selected is not None:
-                        self.config.notifications = selected == 0
-                        if not self.config.save():
-                            raise OSError('Could not save notification preference.')
-                        self._sync_worker_preferences()
-                elif choice == 0:
-                    CONSOLE.clear()
-                    value = CustomPrompt(CONSOLE, self.theme).ask(f"Media folder [{folder}] ❯ ")
-                    if not value or value in ('/exit', '/continue', '/library'):
-                        continue
-                    with CONSOLE.status('Consolidating completed media…'):
-                        result = self.set_download_folder(value)
-                    self.run_fzf(
-                        ['Back'],
-                        title='Media folder saved',
-                        subtitle=f"{result['moved']} moved · {result['deduplicated']} identical copies consolidated · {result['folder']}",
-                    )
-            except (OSError, ValueError, RuntimeError) as exc:
-                self.run_fzf(['Back'], title='Folder change could not complete', subtitle=str(exc))
-
-    def _edit_download_preferences(self):
-        """Current values are preselected; Esc leaves the remaining values unchanged."""
-        config = self.config
-        questions = [
-            ('download_quality', ['Best available', '1080p', '720p', '480p', '360p'],
-             ['best', '1080p', '720p', '480p', '360p'], 'Preferred download quality',
-             'If a server does not offer it, the closest available quality is used'),
-            ('download_speed', ['Unlimited', '10 MB/s', '5 MB/s', '2 MB/s'],
-             ['unlimited', '10MB/s', '5MB/s', '2MB/s'], 'Download speed limit',
-             'Applies to each download separately'),
-            ('download_concurrency', ['1 download (recommended)', '2 downloads', '3 downloads'],
-             [1, 2, 3], 'Simultaneous downloads',
-             'Higher values share your connection and use more CPU and disk bandwidth'),
-        ]
-        for name, labels, values, title, subtitle in questions:
-            current = getattr(config, name, values[0])
-            selected = self.run_fzf(labels, title=title, subtitle=subtitle,
-                                    initial_index=values.index(current) if current in values else 0)
-            if selected is None:
-                break
-            setattr(config, name, values[selected])
-        if not config.save():
-            raise OSError('Could not save download preferences.')
-        self._sync_worker_preferences()
 
     def _restore_media_context(self, metadata):
         self.current_overview_panel = None
@@ -1459,29 +1391,30 @@ class CinemaCLI:
         return await self.search_titles(query, open_exact=True)
 
     def theme_selector(self):
-        theme_names = list(THEMES.keys())
+        names = list(THEMES)
 
-        def fmt_theme(name):
-            if name == "auto":
-                auto_theme = get_auto_theme(refresh=True)
-                indicator = " ★" if name == self.config.theme else ""
-                return f"[{auto_theme['primary']}]● Auto Detect ({auto_theme['source']}){indicator}[/]"
-            colors = THEMES[name]
-            indicator = " ★" if name == self.config.theme else ""
-            return f"[{colors['primary']}]● {name.title()}{indicator}[/]"
+        def label(name):
+            colors = get_auto_theme() if name == "auto" else THEMES[name]
+            text = f"Automatic ({colors.get('source', 'System')})" if name == "auto" else name.title()
+            return f"[{colors['primary']}]● {text}{'  ✓' if name == self.config.theme else ''}[/]"
 
-        idx = self.run_fzf(
-            [fmt_theme(t) for t in theme_names],
-            prompt="🎨 Theme ❯ ",
-            title="🎨 Select Theme",
-            header="Current theme marked with ★"
-        )
+        choice = self.run_fzf([label(name) for name in names], prompt="🎨 Theme ❯ ", title="🎨 Theme",
+                              initial_index=names.index(self.config.theme) if self.config.theme in names else 0)
+        if choice is not None:
+            self.save_setting('theme', names[choice])
 
-        if idx is not None:
-            self.config.theme = theme_names[idx]
-            self.config.save()
-            self.log("✓", f"Theme changed to {theme_names[idx].title()}", f"bold {self.theme['primary']}")
-            time.sleep(0.5)
+    def show_doctor(self):
+        from .doctor import run_doctor
+        CONSOLE.clear()
+        run_doctor(CONSOLE, self.config)
+        self._pause()
+
+    @staticmethod
+    def _pause():
+        try:
+            input("\nPress Enter to continue...")
+        except EOFError:
+            pass
 
     def show_help(self):
         self.banner()
@@ -1495,7 +1428,8 @@ class CinemaCLI:
         CONSOLE.print("[dim]/watch-later - Open your saved Watch Later list[/dim]")
         CONSOLE.print("[dim]/downloads   - Live progress, retry, cancel, and clean up downloads[/dim]")
         CONSOLE.print("[dim]/library     - Play, re-download, or remove downloaded shows and movies[/dim]")
-        CONSOLE.print("[dim]/settings    - Configure media folder, quality, subtitles[/dim]")
+        CONSOLE.print("[dim]/settings    - Quality, player, subtitles, downloads, theme, privacy and backup[/dim]")
+        CONSOLE.print("[dim]/1 /2 /3     - Continue a title listed on the home screen[/dim]")
         CONSOLE.print("[dim]/doctor      - Run environment diagnostics[/dim]")
         CONSOLE.print("[dim]/theme       - Change color theme[/dim]")
         CONSOLE.print("[dim]/help        - Show this help[/dim]")
@@ -1510,8 +1444,9 @@ class CinemaCLI:
         CONSOLE.print("[dim]Enter     - Select item[/dim]")
         CONSOLE.print("[dim]Esc (b)   - Go back / Clear filter[/dim]")
         CONSOLE.print("[dim]Type      - Filter results[/dim]")
-        CONSOLE.print("")
-        input("Press Enter to continue...")
+        CONSOLE.print("[dim]Ctrl+O    - More actions for the selected episode or library item[/dim]")
+        CONSOLE.print("[dim]↑         - Recent searches, on the search line[/dim]")
+        self._pause()
 
     def _unknown_command(self, query):
         known = ['/history', '/continue', '/last-eps', '/last-mv', '/watch-later', '/downloads', '/library',
@@ -1525,16 +1460,21 @@ class CinemaCLI:
             self._address_checked = True
             threading.Thread(target=self.check_site_address, daemon=True).start()
         while True:
-            self.banner()
+            unfinished = self._continue_lines() if CONSOLE.height >= 24 else []
+            self.banner(reserve=len(unfinished) + bool(unfinished) + 1)
             theme = self.theme
+            for line in unfinished:
+                CONSOLE.print(line, no_wrap=True, overflow='ellipsis')
+            if unfinished:
+                CONSOLE.print('')
             CONSOLE.print(f"[{theme['primary']}]Search [dim]• movies • series • anime[/dim][/{theme['primary']}]")
             notice = self._download_notice()
             if notice:
                 CONSOLE.print(f"[dim]{notice}[/dim]")
-            custom_prompt = CustomPrompt(CONSOLE, theme)
+            custom_prompt = CustomPrompt(CONSOLE, theme, blink=self._motion())
 
             recent = RecentSearches()
-            remember = getattr(self.config, 'remember_searches', True)
+            remember = self._preference('remember_searches')
             if not hasattr(self, 'search_history'):
                 self.search_history = recent.load() if remember else []
             if self.search_history:
@@ -1880,13 +1820,24 @@ class CinemaCLI:
             Text(description[:200] + "..." if len(description) > 200 else description, style="dim") if description else Text("")
         )
 
+    def _motion(self):
+        return self._preference('animations') and not getattr(self, 'no_animation', False)
+
+    def _working(self, label):
+        """Show that work is going on; without animations the text just stays still."""
+        text = Text(label + " …", style=self.theme.get("primary", "cyan"))
+        if self._motion():
+            return CONSOLE.status(text, spinner="dots")
+        CONSOLE.print(text)
+        return nullcontext()
+
     async def _load_with_retry(self, label, operation, *args, empty_message=None):
         """Retry a recoverable operation without losing the current screen."""
         while True:
             error = None
             try:
                 self.banner()
-                with CONSOLE.status(Text(label + " …", style=self.theme.get("primary", "cyan")), spinner="dots"):
+                with self._working(label):
                     result = await asyncio.to_thread(operation, *args)
                 if result:
                     return result
@@ -2227,7 +2178,7 @@ class CinemaCLI:
             url = server['video_url']
             height = getattr(url, 'height', None) or pick_height(server_heights(server), height_of(quality))
             return ResolvedStream(url, LIVE, height, server)
-        with CONSOLE.status(Text(f"Opening {server_name(server)} …", style=self.theme.get("primary", "cyan"))):
+        with self._working(f"Opening {server_name(server)}"):
             return await asyncio.to_thread(resolve_stream, server, quality, scraper.base_url)
 
     def _play_stream(self, stream, quality, title, start_at, **details):
@@ -2254,7 +2205,7 @@ class CinemaCLI:
         loop = asyncio.get_running_loop()
         color = self.theme.get('primary', 'cyan')
         with Progress(
-            SpinnerColumn("dots2"),
+            *([SpinnerColumn("dots2")] if self._motion() else []),
             TextColumn("[progress.description]{task.description}"),
             BarColumn(bar_width=25),
             TextColumn(f"[bold {color}]{{task.completed}}/{{task.total}}[/]"),
@@ -2410,7 +2361,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Browse, play and download movies, series and anime.")
     parser.add_argument("--version", action="version", version=f"cenima-cli {__version__}")
     parser.add_argument("--doctor", action="store_true", help="Check the local environment and exit")
-    parser.add_argument("--no-animation", action="store_true", help="Disable welcome-screen motion")
+    parser.add_argument("--no-animation", action="store_true", help="Disable spinners and the blinking cursor")
     parser.add_argument("--export-settings", metavar="PATH", help="Export redacted settings as JSON")
     parser.add_argument("--import-settings", metavar="PATH", help="Import and validate settings JSON")
     args = parser.parse_args(argv)

@@ -109,17 +109,25 @@ def child(mode):
         except SystemExit as stopped:
             if stopped.code not in (0, None):
                 raise
+        print('SAVED_QUALITY=' + cli.Config().stream_quality, flush=True)
         print('FLOW_EXITED', flush=True)
         time.sleep(0.5)
 
 
 def exercise(python, mode, steps):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state:
+        return _exercise(python, mode, steps, state)
+
+
+def _exercise(python, mode, steps, state):
     import winpty
 
     columns, rows = (70, 12) if mode == 'downloads' else (35, 10) if mode == 'welcome' else (110, 35)
     terminal = winpty.PTY(columns, rows, backend=winpty.Backend.ConPTY)
     arguments = subprocess.list2cmdline([str(Path(__file__).resolve()), '--child', mode])
     environment = {key: value for key, value in os.environ.items() if key != 'TERM'}
+    # Never read or write the developer's own settings, searches or queue.
+    environment['CENIMA_CONFIG_DIR'] = state
     with patch.dict(os.environ, environment, clear=True):
         terminal.spawn(python, arguments, cwd=str(ROOT))
     output = ''
@@ -183,7 +191,8 @@ def exercise(python, mode, steps):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python', default=sys.executable)
-    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'library', 'flow', 'welcome'])
+    parser.add_argument('--only', help='Run one scenario')
+    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings'])
     args = parser.parse_args()
     if args.child:
         child(args.child)
@@ -201,9 +210,13 @@ def main():
         'library': [('2/2', '\r'), ('S01E02', '\x0f'), ('disk', '\x1b'),
                     ('S01E02', '\x1b'), ('2/2', '\x1b'), ('LIBRARY_EXITED', '')],
         'flow': [('Search', 'hija\r'), ('Hijack', '\x1b'), ('Search', 'exit\r')],
-        'welcome': [('Search', 'x' * 45), ('xxxxx', '\x1b'), ('Search', 'exit\r'), ('FLOW_EXITED', '')],
+        'settings': [('Search', '/settings\r'), ('Streaming', '\r'), ('Preferred', '\r'), ('720p', '\x1b[B\x1b[B\r'),
+                     ('720p', '\x1b'), ('Streaming', '\x1b'), ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
+        'welcome': [('Search', 'x' * 45), ('xxxxx', '\x1bexit\r'), ('FLOW_EXITED', '')],
     }
     for mode, steps in scenarios.items():
+        if args.only and mode != args.only:
+            continue
         if mode == 'flow':
             # The application exits via SystemExit, so use a visible goodbye
             # marker as the final assertion rather than a fixture return value.

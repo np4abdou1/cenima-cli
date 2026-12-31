@@ -288,6 +288,15 @@ class HistoryManager:
         items.sort(key=lambda x: x.last_watched, reverse=True)
         return items[:limit]
 
+    def remove(self, progress: WatchProgress) -> None:
+        """Forget one entry. Every other entry is untouched."""
+        saved = progress.model_dump(mode="json")
+        fields = ("show_title", "show_url", "season_number", "season_part", "episode_number", "last_watched")
+        with self._transaction():
+            self._history = {key: data for key, data in self._history.items()
+                             if not isinstance(data, dict) or any(data.get(name) != saved.get(name) for name in fields)}
+            self._write_locked()
+
     def clear_history(self) -> None:
         with self._transaction():
             self._history = {}

@@ -24,7 +24,9 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 
 - Classic ASCII art welcome screen with native `fzf` picker (and `RichPicker` fallback)
 - Movies, seasons, episodes, and latest-added catalogs
-- Resume watching and recent watch history
+- Choose the quality for streaming and downloads, with file sizes where the server lists them
+- Automatic change to the next server, continuing at the same position
+- Resume watching from the home screen, and recent watch history
 - Managed offline library and Watch Later
 - Built-in yt-dlp downloads, optional aria2c, and guarded IDM handoff
 - Episode shortcuts for play, single download, and selective batch download; configurable 1–3 concurrent transfers
@@ -137,21 +139,36 @@ returns while in a menu. Inside text fields, `b` remains ordinary text.
 | Command | Shortcut | Purpose |
 | --- | --- | --- |
 | `/history` | `/h` | Recent watch history |
-| `/continue` | `/c` | Continue watching |
+| `/continue` | `/c` | Continue the latest unfinished title |
+| `/1` `/2` `/3` | | Continue a title listed on the home screen |
 | `/library` | `/l` | Play, re-download, or remove downloaded shows and movies |
 | `/downloads` | `/d` | Live progress, retry, cancel, clean up |
 | `/watch-later` | `/wl` | Saved titles |
 | `/last-eps` | `/le` | Latest episode additions |
 | `/last-mv` | `/lm` | Latest movie additions |
-| `/settings` | `/s` | Download folder and preferences |
+| `/settings` | `/s` | Streaming, player, subtitles, downloads, theme, privacy, backup |
 | `/doctor` | `/do` | Environment diagnostics |
 | `/folder` | `/f` | Open the media folder |
 | `/theme` | `/theme` | Terminal theme |
 | `/export-settings` | `/x` | Export redacted settings |
 | `/import-settings` | `/i` | Import validated settings |
 
-For minor title spelling mistakes, search results are reranked by fuzzy similarity,
-while exact and close matches remain first.
+Exact and close matches come first. When nothing matches, similar titles are
+suggested, so `yelowstone` finds Yellowstone. `↑` on the search line recalls earlier
+searches, and closing a title returns to the results. If the site has moved, the
+search is repeated at its new address.
+
+## Quality and servers
+
+**Play** starts at once in the quality saved in `/settings`. **Play with another
+quality** lists what the title really offers. In an episode list, `Ctrl+O` opens the
+same choices. If a title does not have the saved quality, the nearest lower one is
+used, or the lowest available when there is none, and the player says so.
+
+When a server fails, the next working one starts by itself. A video closed before its
+end can continue at the same position in another quality or on another server. Quality
+cannot be changed while the video is still playing. File hosts that only offer browser
+downloads are not listed.
 
 ## Downloads
 
@@ -175,7 +192,8 @@ In the live view, `r` retries, `c` cancels and `x` removes the highlighted item.
 Files are verified in a hidden staging folder and appear in the media folder only
 when complete; their temporary data is then removed. **Clean up leftover download
 data** in `/downloads` clears fragments left by older versions after confirmation.
-The preferred quality falls back to the closest one a server offers.
+**Download with another quality** works for one title or a whole selection of episodes.
+The library shows the quality each finished file really has.
 
 The library groups episodes by show and offers the next downloaded episode after
 playback. `Ctrl+O` opens options: show in folder, delete, remove, or download again.
@@ -190,12 +208,18 @@ State is stored in:
 
 - `~/.config/cenima-cli/config.json`
 - `~/.config/cenima-cli/history.json`
+- `~/.config/cenima-cli/searches.json`
 - `~/.config/cenima-cli/watch_later.json`
 - `~/.config/cenima-cli/media.sqlite3`
 - `~/.config/cenima-cli/logs/cenima.log`
 
 The diagnostic log rotates at 2 MB with three backups. URLs, secrets, cookies,
 authorization values, and user paths are redacted before writing.
+
+Settings are checked when loaded and imported, and one invalid value does not affect
+the others. Extra mpv options can be added in `/settings`; they are never exported or
+imported, because mpv options can run scripts. History and searches can be turned off
+or cleared under **Privacy**.
 
 Use `/doctor` or `cinema-cli --doctor` to display the environment and log location.
 

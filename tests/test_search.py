@@ -153,6 +153,8 @@ def app():
     app.config = Mock(remember_searches=False)
     app.config.get_theme.return_value = cli_module.THEMES['blue']
     app.banner = Mock()
+    app.history = Mock()
+    app.history.get_recent_history.return_value = []
     app.run_fzf = Mock(return_value=0)
     with patch.object(cli_module, 'CONSOLE', Console(file=io.StringIO(), width=100)):
         yield app
