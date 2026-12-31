@@ -79,7 +79,8 @@ def verified_details(directory, title):
 def leftover_files(store, directory):
     """Transfer fragments of finished titles; never recovered copies or unfinished work."""
     root = Path(directory) / '.partial'
-    unfinished = {partial_root(job['directory'], job['download_title']) for job in store.jobs()
+    # The same folder can be written differently, for example through a link or a short Windows name.
+    unfinished = {partial_root(job['directory'], job['download_title']).resolve() for job in store.jobs()
                   if job['status'] not in ('completed', 'delegated')}
     found = []
     for title in (root.iterdir() if root.is_dir() else ()):
@@ -87,7 +88,7 @@ def leftover_files(store, directory):
             finished = json.loads((title / 'owner.json').read_text(encoding='utf-8')).get('completed')
         except (OSError, ValueError, AttributeError):
             continue
-        if finished and title not in unfinished:
+        if finished and title.resolve() not in unfinished:
             found.extend(path for path in title.rglob('*') if path.is_file()
                          and path.name not in ('owner.json', 'download.lock')
                          and 'recovered' not in path.relative_to(title).parts)

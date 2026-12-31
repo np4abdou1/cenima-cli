@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -225,6 +226,20 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(remove_leftovers(files), 5)
         self.assertTrue(all(path.exists() for path in kept))
         self.assertTrue((partial_root(self.folder, 'Two') / 'source' / 'a.part').exists())
+
+    def test_cleanup_keeps_unfinished_work_when_the_folder_is_reached_through_a_link(self):
+        self.store.enqueue(self.item('/two', 'Two'), self.folder)
+        root = partial_root(self.folder, 'Two')
+        (root / 'source').mkdir(parents=True)
+        (root / 'owner.json').write_text('{"completed": {"name": "n"}}', encoding='utf-8')
+        (root / 'source' / 'a.part').write_bytes(b'12345')
+        link = self.folder.parent / 'link'
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(self.folder), str(link))
+        else:
+            link.symlink_to(self.folder, target_is_directory=True)
+        self.assertEqual(leftover_files(self.store, link), [])
 
     def wait_for(self, predicate):
         deadline = time.monotonic() + 8

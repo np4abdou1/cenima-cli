@@ -64,7 +64,7 @@ class ValidationTests(unittest.TestCase):
 
     def test_output_and_import_paths_cannot_escape_base(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
             output = safe_output_path(base, 'فيلم عربي.mp4')
             self.assertEqual(output.parent, base)
             with self.assertRaises(ValueError):
