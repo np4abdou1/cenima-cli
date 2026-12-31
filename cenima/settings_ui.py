@@ -54,7 +54,7 @@ class SettingsScreens:
         sections = [
             ('🎬 Streaming', self._streaming_rows, None),
             ('🖥  Player', self._player_rows, 'Used the next time a video opens'),
-            ('💬 Subtitles', self._subtitle_rows, 'For separate subtitle tracks, not text that is part of the picture'),
+            ('💬 Subtitles', self._subtitle_rows, 'Only for separate subtitle tracks. Many videos have the Arabic text in the picture, which cannot be changed'),
             ('⬇  Downloads', self._download_rows, 'Quality and speed apply to downloads you add from now on'),
             ('🎨 Appearance', self._appearance_rows, None),
             ('⚙  General', self._general_rows, None),
@@ -236,6 +236,7 @@ class SettingsScreens:
         if self.run_fzf(['Keep', 'Clear everything'], title='Clear all watch history?',
                         subtitle='Saved positions and watched marks are lost. This cannot be undone.') == 1:
             self.history.clear_history()
+            self.next_up.keep_only([])
 
     def _clear_searches(self):
         from .search import RecentSearches

@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+APP_SCENARIOS = ('flow', 'settings', 'welcome', 'guide', 'setup')
 
 
 def child(mode):
@@ -38,7 +39,7 @@ def child(mode):
         app.config = type('Config', (), {'get_theme': lambda self: cli.THEMES['blue']})()
         options = {'initial_index': 1} if mode == 'fzf_initial' else {'shortcuts': {'r': 1}} if mode == 'fzf_retry' else {'multi': True} if mode == 'multi' else {}
         with patch('cenima.cli.shutil.which', return_value=None) if mode in ('fallback', 'multi') else ExitStack():
-            result = app.run_fzf(['First 🎬 عربي', 'Second français'], title='SMOKE_MENU', **options)
+            result = app.run_fzf(['First 🎬 عربي', 'Second français'], title='SMOKE_MENU', details=['FACT_LINE'], **options)
         print('MENU_RESULT=' + str(result), flush=True)
         time.sleep(0.5)
         return
@@ -104,6 +105,8 @@ def child(mode):
         stack.enter_context(patch.object(cli, 'HistoryManager', lambda: HistoryManager(directory / 'history.json')))
         stack.enter_context(patch.object(cli, 'get_github_stars', return_value=0))
         stack.enter_context(patch.object(cli, 'scraper', FixtureCatalogue()))
+        if mode != 'setup':
+            (directory / 'config.json').write_text('{}', encoding='utf-8')
         try:
             cli.main([])
         except SystemExit as stopped:
@@ -134,6 +137,7 @@ def _exercise(python, mode, steps, state):
     transcript = ''
     win32_input = False
     pending = list(steps)
+    left_page = False
     started = time.monotonic()
     deadline = started + 30
     try:
@@ -142,10 +146,13 @@ def _exercise(python, mode, steps, state):
             if chunk:
                 output = (output + chunk)[-20000:]
                 transcript = (transcript + chunk)[-40000:]
+                left_page = left_page or '\x1b[?1049l' in transcript
                 win32_input = win32_input or '\x1b[?9001h' in transcript
             plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output)
             if pending and pending[0][0] in plain:
                 marker, keys = pending.pop(0)
+                if left_page and mode in APP_SCENARIOS and marker not in ('FLOW_EXITED', 'SAVED_QUALITY=720p'):
+                    raise RuntimeError('The full-screen page was closed before the app ended')
                 output = ''
                 if keys is None:
                     continue
@@ -192,7 +199,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python', default=sys.executable)
     parser.add_argument('--only', help='Run one scenario')
-    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings'])
+    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings', 'guide', 'setup'])
     args = parser.parse_args()
     if args.child:
         child(args.child)
@@ -201,8 +208,8 @@ def main():
         parser.error('ConPTY checks require Windows')
     scenarios = {
         'prompt': [('Input', 'caféع\b\r'), ('PROMPT_RESULT="caf\\u00e9"', '')],
-        'fzf': [('Second', 'Second\r'), ('MENU_RESULT=1', '')],
-        'fallback': [('Second', '\x1b[B\r'), ('MENU_RESULT=1', '')],
+        'fzf': [('FACT_LINE', 'Second\r'), ('MENU_RESULT=1', '')],
+        'fallback': [('FACT_LINE', '\x1b[B\r'), ('MENU_RESULT=1', '')],
         'fzf_initial': [('Second', '\r'), ('MENU_RESULT=1', '')],
         'fzf_retry': [('Second', 'r'), ('MENU_RESULT=1', '')],
         'multi': [('Second', '\t\x1b[B\t\r'), ('MENU_RESULT=[0, 1]', '')],
@@ -210,8 +217,13 @@ def main():
         'library': [('2/2', '\r'), ('S01E02', '\x0f'), ('disk', '\x1b'),
                     ('S01E02', '\x1b'), ('2/2', '\x1b'), ('LIBRARY_EXITED', '')],
         'flow': [('Search', 'hija\r'), ('Hijack', '\x1b'), ('Search', 'exit\r')],
-        'settings': [('Search', '/settings\r'), ('Streaming', '\r'), ('Preferred', '\r'), ('720p', '\x1b[B\x1b[B\r'),
-                     ('720p', '\x1b'), ('Streaming', '\x1b'), ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
+        'settings': [('Search', '/settings\r'), ('Appearance', '\r'), ('Preferred', '\r'), ('240p', '\x1b[B\x1b[B\r'),
+                     ('Preferred', '\x1b'), ('Appearance', '\x1b'), ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
+        'guide': [('Search', '/menu\r'), ('Top rated', '\x1b'), ('Search', '/help\r'), ('recalls', '\x1b'),
+                  ('Search', '/doctor\r'), ('Log file', '\x1b'), ('Search', '/browse\r'), ('Netflix', '\x1b'),
+                  ('Search', 'exit\r'), ('FLOW_EXITED', '')],
+        'setup': [('Three quick steps', '\r'), ('prefer', '720p\r'), ('downloads go', '\r'), ('ready', '\r'),
+                  ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
         'welcome': [('Search', 'x' * 45), ('xxxxx', '\x1bexit\r'), ('FLOW_EXITED', '')],
     }
     for mode, steps in scenarios.items():

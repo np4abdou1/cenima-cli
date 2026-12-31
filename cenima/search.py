@@ -128,18 +128,24 @@ def _title_key(item):
     return item.get('type'), _words(clean_show_title(item.get('title', '')))
 
 
+def new_titles(items, known):
+    """Items whose title is not in the list yet, without repeats."""
+    seen, fresh = {_title_key(item) for item in known}, []
+    for item in items:
+        if _title_key(item) not in seen:
+            seen.add(_title_key(item))
+            fresh.append(item)
+    return fresh
+
+
 def load_more(scraper, query, known, page, attempts=3):
     """Titles from the next listing pages that are not shown yet, as (new, page, more)."""
-    seen = {_title_key(item) for item in known}
     fresh, more = [], True
     for _ in range(attempts):
         page += 1
         batch = scraper.search_page(query, page)
         more = batch['more']
-        for item in batch['results']:
-            if _title_key(item) not in seen:
-                seen.add(_title_key(item))
-                fresh.append(item)
+        fresh += new_titles(batch['results'], list(known) + fresh)
         if not more or len(fresh) >= 10:
             break
     return sorted(fresh, key=lambda item: relevance(item, query)), page, more

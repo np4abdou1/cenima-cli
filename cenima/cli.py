@@ -32,6 +32,9 @@ from .models import WatchStatus, NavigationOutcome, PlaybackOutcome, canonical_c
 from .mpv import run_mpv_monitored
 from .search import RecentSearches
 from .settings_ui import SettingsScreens
+from .guide_ui import MENU, OTHER_COMMANDS, GuideScreens
+from .details import fact_lines
+from .errors import explain
 from .picker import RichPicker, CustomPrompt, PickerAction
 from .accent import get_auto_theme
 from .health import ServerHealthChecker, LIVE, SLOW, OFFLINE
@@ -40,7 +43,7 @@ from .streams import (
     rank_servers, resolve_stream, server_heights, server_name, stream_referer,
 )
 from .config import (
-    __version__, __author__, __license__,
+    __version__,
     CONFIG_DIR, CONFIG_FILE, COMPLETED_THRESHOLD,
     ASCII_ART, GOODBYE_ART,
     THEMES
@@ -225,7 +228,7 @@ class Config:
         return theme
 
 
-class CinemaCLI(SettingsScreens):
+class CinemaCLI(SettingsScreens, GuideScreens):
     def __init__(self):
         self.config = Config()
         self.history = HistoryManager()
@@ -233,13 +236,13 @@ class CinemaCLI(SettingsScreens):
         self.watch_later = WatchLaterStore()
         self.picker_hint = "↑↓ navigate • Enter select • Esc back"
         self.current_show_title = ""
-        self.current_overview_panel = None
+        self.current_details = {}
         self.current_episodes = []
         self.current_episode_index = 0
         self.current_season = None
         self.github_stars = get_github_stars(allow_network=False)
         threading.Thread(target=self._refresh_stars_background, daemon=True).start()
-        self.check_deps()
+        self._first_run = not CONFIG_FILE.exists()
 
     def _refresh_stars_background(self):
         try:
@@ -318,10 +321,7 @@ class CinemaCLI(SettingsScreens):
         return self.config.get_theme()
 
     def check_deps(self):
-        if not shutil.which("mpv"):
-            CONSOLE.print("[bold red]✗ Missing dependency:[/bold red] mpv")
-            CONSOLE.print("[dim]Install mpv (and optionally fzf) using your package manager.[/dim]")
-            sys.exit(1)
+        return bool(shutil.which("mpv"))
 
     def log(self, emoji: str, message: str, style: str = "dim"):
         CONSOLE.print(f"[{style}]{emoji} {message}[/{style}]")
@@ -394,6 +394,7 @@ class CinemaCLI(SettingsScreens):
 
         info_text.append("\n")
         info_text.append("  Commands\n", style=f"bold {theme['primary']}")
+        info_text.append("    /menu       /browse      (start here)\n", style="dim")
         info_text.append("    /continue   /history     /last-eps   /last-mv\n", style="dim")
         info_text.append("    /downloads  /library     /watch-later /settings\n", style="dim")
         info_text.append("    /theme      /doctor      /help       exit (Esc)", style="dim")
@@ -408,7 +409,7 @@ class CinemaCLI(SettingsScreens):
         if available_height >= 3:
             compact.append(Text(f'{watched_movies} movies · {watched_eps} episodes · {hours} hours watched',
                                 style='dim', no_wrap=True))
-        commands = ['/continue', '/history', '/last-eps', '/last-mv', '/downloads',
+        commands = ['/menu', '/browse', '/continue', '/history', '/last-eps', '/last-mv', '/downloads',
                     '/library', '/watch-later', '/settings', '/theme', '/doctor', '/help', 'exit']
         columns = max(1, min(4, CONSOLE.width // 15))
         command_rows = [' '.join(command.ljust(14) for command in commands[i:i + columns]).rstrip()
@@ -429,12 +430,22 @@ class CinemaCLI(SettingsScreens):
         CONSOLE.print(Text(GOODBYE_ART, style=theme['primary']))
         CONSOLE.print("[dim]Thanks for watching with cenima-cli! 🎬[/dim]\n")
 
-    def _print_focus_panel(self, title: str, subtitle: Optional[str] = None):
-        theme = self.theme
-        CONSOLE.print(f"[bold {theme['primary']}]{escape(title)}[/bold {theme['primary']}]")
-        if subtitle:
-            CONSOLE.print(f"[dim]{escape(subtitle)}[/dim]")
-        CONSOLE.print("")
+    @staticmethod
+    def _keep_screen():
+        """Stay on the app's own full-screen page.
+
+        Another program may leave it when it ends, and everything drawn after
+        that would pile up in the terminal's scrollback.
+        """
+        if CONSOLE.is_alt_screen:
+            CONSOLE.set_alt_screen(True)
+
+    @staticmethod
+    def _wrapped(text):
+        return [escape(line) for line in textwrap.wrap(str(text), width=max(20, CONSOLE.width - 8))]
+
+    def _title_facts(self):
+        return fact_lines(getattr(self, 'current_details', None))
 
     def run_fzf(
         self,
@@ -447,17 +458,22 @@ class CinemaCLI(SettingsScreens):
         shortcuts: Optional[Dict] = None,
         notice: Any = None,
         multi: bool = False,
+        details: Optional[List[str]] = None,
     ) -> Any:
+        """Pick one row. ``details`` are extra lines of markup shown above the list."""
         if not items:
             return [] if multi else None
 
         CONSOLE.clear()
+        # The list itself always keeps some room on small terminals.
+        details = list(details or [])[:max(0, CONSOLE.height - 12)]
 
         if shutil.which("fzf"):
             try:
                 cmd = [
                     "fzf",
-                    "--height=100%",
+                    # At 100% fzf closes the app's full-screen page when it ends.
+                    "--height=99%",
                     "--layout=reverse",
                     "--border",
                     "--prompt=" + prompt,
@@ -510,8 +526,9 @@ class CinemaCLI(SettingsScreens):
                     elif isinstance(notice_text, str):
                         header_parts.append(to_plain(notice_text))
 
-                if header_parts:
-                    cmd.append(f"--header={' · '.join(p for p in header_parts if p)}")
+                header_lines = [' · '.join(p for p in header_parts if p)] + [to_ansi(line) for line in details]
+                if any(header_lines):
+                    cmd.append("--header=" + "\n".join(line for line in header_lines if line))
 
                 ansi_items = [to_ansi(str(item)) for item in items]
                 input_data = "\n".join([f"{i+1}. {item}" for i, item in enumerate(ansi_items)])
@@ -533,6 +550,8 @@ class CinemaCLI(SettingsScreens):
                             proc.kill()
                         proc.communicate()
                         raise
+                    finally:
+                        self._keep_screen()
 
                 if proc.returncode == 0 and out.strip():
                     lines = out.splitlines()
@@ -567,6 +586,7 @@ class CinemaCLI(SettingsScreens):
             initial_index=initial_index,
             shortcuts=shortcuts,
             multi=multi,
+            details=details,
         )
 
     def run_fzf_objects(
@@ -580,6 +600,7 @@ class CinemaCLI(SettingsScreens):
         initial_index: int = 0,
         shortcuts: Optional[Dict] = None,
         notice: Any = None,
+        details: Optional[List[str]] = None,
     ) -> Optional[Any]:
         if not items:
             return None
@@ -594,6 +615,7 @@ class CinemaCLI(SettingsScreens):
             initial_index=initial_index,
             shortcuts=shortcuts,
             notice=notice,
+            details=details,
         )
         if isinstance(idx, PickerAction):
             item = items[idx.index] if idx.index is not None and 0 <= idx.index < len(items) else None
@@ -619,14 +641,15 @@ class CinemaCLI(SettingsScreens):
             '/t': '/last-mv', '/trending': '/last-mv',
             '/theme': '/theme', '/v': '/version', '/help': '/help',
             '/f': '/folder', '/folder': '/folder',
+            '/m': '/menu', '/b': '/browse', '/version': '/version', '/?': '/help',
         }
         cmd = command_aliases.get(cmd, cmd)
 
         if cmd in ('/1', '/2', '/3'):
-            unfinished = self._continue_watching()
+            entries = self._home_entries()
             position = int(cmd[1]) - 1
-            if position < len(unfinished):
-                await self.resume_progress(unfinished[position])
+            if position < len(entries):
+                await self._continue_entry(entries[position])
             else:
                 self.run_fzf(['Back'], title='Nothing to continue here')
             return True
@@ -662,11 +685,12 @@ class CinemaCLI(SettingsScreens):
             await self.show_history_menu()
             return True
         elif cmd in ('/continue', '/resume'):
-            recent = self._continue_watching(limit=1)
-            if recent:
-                await self.resume_progress(recent[0])
+            entries = self._home_entries(limit=1)
+            if entries:
+                await self._continue_entry(entries[0])
             else:
-                self.run_fzf(['Back'], title='No unfinished titles yet')
+                self.run_fzf(['Back'], title='Nothing to continue yet',
+                             subtitle='Titles you start appear here · /browse helps you find one')
             return True
         elif cmd == '/library':
             self.show_library()
@@ -674,14 +698,20 @@ class CinemaCLI(SettingsScreens):
         elif cmd == '/downloads':
             await self.show_download_queue()
             return True
+        elif cmd == "/menu":
+            await self.show_menu()
+            return True
+        elif cmd == "/browse":
+            await self.show_browse()
+            return True
+        elif cmd == "/setup":
+            self.show_setup()
+            return True
         elif cmd == "/help":
-            self.show_help()
+            await self.show_help()
             return True
         elif cmd == "/version":
-            self.banner()
-            CONSOLE.print(f"[bold]cenima-cli[/bold] v{__version__}")
-            CONSOLE.print(f"[dim]Author: {__author__} • License: {__license__}[/dim]")
-            self._pause()
+            self.show_version()
             return True
         elif cmd == "/back":
             return True
@@ -757,6 +787,7 @@ class CinemaCLI(SettingsScreens):
                     return
             elif action == 2:
                 self.history.remove(selected)
+                self.next_up.keep_only(self.history.get_recent_history(limit=5000))
             elif action == 3:
                 self.confirm_clear_history()
 
@@ -776,23 +807,56 @@ class CinemaCLI(SettingsScreens):
                         f"/{format_seconds(item.duration)}[/]")
         return f"{badge} [b]{escape(item.show_title)}[/]{escape(detail)}{progress}"
 
-    def _continue_watching(self, limit=3):
-        """Latest unfinished item of each title, newest first."""
-        found = {}
+    @property
+    def next_up(self):
+        if not hasattr(self, '_next_up'):
+            from .next_up import NextUp
+            self._next_up = NextUp(CONFIG_DIR / 'next_up.json', TopCinemaScraper)
+        return self._next_up
+
+    def _home_entries(self, limit=3):
+        """Latest item of each title as (item, next episode), newest first.
+
+        The next episode is None for a title that was stopped before its end.
+        """
+        entries, seen = [], set()
         for item in self.history.get_recent_history(limit=200):
             key = item.show_title.casefold()
-            if key not in found:
-                # A title whose latest episode is finished has nothing to continue.
-                found[key] = item if item.time_pos > 0 and item.status != WatchStatus.COMPLETED else None
-        return [item for item in found.values() if item is not None][:limit]
+            if key in seen:
+                continue
+            seen.add(key)
+            following = self.next_up.get(item)
+            if following or (item.time_pos > 0 and item.status != WatchStatus.COMPLETED):
+                entries.append((item, following))
+            if len(entries) >= limit:
+                break
+        return entries
+
+    def _find_next_episodes(self):
+        """Look up what follows recently finished episodes, for the next time home is shown."""
+        latest = {}
+        for item in self.history.get_recent_history(limit=200):
+            latest.setdefault(item.show_title.casefold(), item)
+        if latest:
+            self.next_up.refresh(list(latest.values()))
 
     def _continue_lines(self):
         lines = []
-        for number, item in enumerate(self._continue_watching(), 1):
-            episode = f" · S{item.season_number or '?'}E{item.episode_number}" if item.episode_number else ""
-            lines.append(f"  [bold]/{number}[/] {escape(item.show_title[:50] + episode)} "
-                         f"[dim]{int(item.progress_pct)}% · {format_seconds(item.time_pos)}[/]")
+        for number, (item, following) in enumerate(self._home_entries(), 1):
+            season = following['season'].get('season_number') if following else item.season_number
+            episode = following['episode_number'] if following else item.episode_number
+            label = f" · S{season or '?'}E{episode}" if episode else ""
+            state = "next episode" if following else f"{int(item.progress_pct)}% · {format_seconds(item.time_pos)}"
+            lines.append(f"  [bold]/{number}[/] {escape(item.show_title[:50] + label)} [dim]{state}[/]")
         return ["[dim]Continue watching[/]"] + lines if lines else []
+
+    async def _continue_entry(self, entry):
+        item, following = entry
+        if not following:
+            return await self.resume_progress(item)
+        self.current_show_title, self.current_show_url = item.show_title, item.show_url
+        self.current_details = {}
+        return await self.handle_season_episodes(dict(following['season']), start_url=following['url'])
 
     async def show_latest(self, kind):
         from .download import media_title
@@ -835,6 +899,7 @@ class CinemaCLI(SettingsScreens):
                 continue
             self.current_show_title = context['show_title']
             self.current_show_url = context['show_url']
+            self.current_details = {}
             self.current_season = {
                 'season_number': context.get('season_number'),
                 'season_part': context.get('season_part'),
@@ -903,7 +968,7 @@ class CinemaCLI(SettingsScreens):
         return result
 
     def _restore_media_context(self, metadata):
-        self.current_overview_panel = None
+        self.current_details = {}
         self.current_show_title = metadata['show_title']
         self.current_show_url = metadata.get('show_url') or metadata.get('catalog_url')
         self.current_episode_index = 0
@@ -1403,63 +1468,27 @@ class CinemaCLI(SettingsScreens):
         if choice is not None:
             self.save_setting('theme', names[choice])
 
-    def show_doctor(self):
-        from .doctor import run_doctor
-        CONSOLE.clear()
-        run_doctor(CONSOLE, self.config)
-        self._pause()
-
-    @staticmethod
-    def _pause():
-        try:
-            input("\nPress Enter to continue...")
-        except EOFError:
-            pass
-
-    def show_help(self):
-        self.banner()
-        theme = self.theme
-
-        CONSOLE.print(f"[bold {theme['primary']}]📚 Commands[/bold {theme['primary']}]")
-        CONSOLE.print("[dim]/history     - View recent watch history & continue watching[/dim]")
-        CONSOLE.print("[dim]/continue    - Resume your most recent unfinished title[/dim]")
-        CONSOLE.print("[dim]/last-eps    - Browse latest added episodes[/dim]")
-        CONSOLE.print("[dim]/last-mv     - Browse latest added movies[/dim]")
-        CONSOLE.print("[dim]/watch-later - Open your saved Watch Later list[/dim]")
-        CONSOLE.print("[dim]/downloads   - Live progress, retry, cancel, and clean up downloads[/dim]")
-        CONSOLE.print("[dim]/library     - Play, re-download, or remove downloaded shows and movies[/dim]")
-        CONSOLE.print("[dim]/settings    - Quality, player, subtitles, downloads, theme, privacy and backup[/dim]")
-        CONSOLE.print("[dim]/1 /2 /3     - Continue a title listed on the home screen[/dim]")
-        CONSOLE.print("[dim]/doctor      - Run environment diagnostics[/dim]")
-        CONSOLE.print("[dim]/theme       - Change color theme[/dim]")
-        CONSOLE.print("[dim]/help        - Show this help[/dim]")
-        CONSOLE.print("[dim]/version     - Show version info[/dim]")
-        CONSOLE.print("[dim]exit         - Quit the application[/dim]")
-        CONSOLE.print("")
-        CONSOLE.print(f"[bold {theme['primary']}]🎮 Controls[/bold {theme['primary']}]")
-        CONSOLE.print("[dim]↑/↓ (j/k) - Navigate item lists[/dim]")
-        CONSOLE.print("[dim]/         - Live filter list items[/dim]")
-        CONSOLE.print("[dim]PgUp/PgDn - Page scroll up / down[/dim]")
-        CONSOLE.print("[dim]Home/End  - Jump to top / bottom[/dim]")
-        CONSOLE.print("[dim]Enter     - Select item[/dim]")
-        CONSOLE.print("[dim]Esc (b)   - Go back / Clear filter[/dim]")
-        CONSOLE.print("[dim]Type      - Filter results[/dim]")
-        CONSOLE.print("[dim]Ctrl+O    - More actions for the selected episode or library item[/dim]")
-        CONSOLE.print("[dim]↑         - Recent searches, on the search line[/dim]")
-        self._pause()
-
     def _unknown_command(self, query):
-        known = ['/history', '/continue', '/last-eps', '/last-mv', '/watch-later', '/downloads', '/library',
-                 '/settings', '/doctor', '/theme', '/help', '/version', '/export', '/import', '/folder']
+        known = [row[0] for row in MENU + OTHER_COMMANDS if row[0].startswith('/') and ' ' not in row[0]]
         close = get_close_matches(query.lower().split()[0], known, n=1, cutoff=0.5)
         self.run_fzf(['Back'], title=escape(f'Unknown command: {query}'),
-                     subtitle=f"Did you mean {close[0]}? " if close else '/help lists every command')
+                     subtitle=f"Did you mean {close[0]}? " if close else '/menu lists everything')
+
+    def leave(self):
+        """Close the app, unless the user prefers to keep downloading."""
+        if self.confirm_exit():
+            self.goodbye()
+            sys.exit(0)
 
     async def search_flow(self):
+        if getattr(self, '_first_run', False):
+            self._first_run = False
+            self.show_setup()
         if not getattr(self, '_address_checked', False):
             self._address_checked = True
             threading.Thread(target=self.check_site_address, daemon=True).start()
         while True:
+            self._find_next_episodes()
             unfinished = self._continue_lines() if CONSOLE.height >= 24 else []
             self.banner(reserve=len(unfinished) + bool(unfinished) + 1)
             theme = self.theme
@@ -1467,10 +1496,11 @@ class CinemaCLI(SettingsScreens):
                 CONSOLE.print(line, no_wrap=True, overflow='ellipsis')
             if unfinished:
                 CONSOLE.print('')
-            CONSOLE.print(f"[{theme['primary']}]Search [dim]• movies • series • anime[/dim][/{theme['primary']}]")
+            CONSOLE.print(f"[{theme['primary']}]Search [dim]• movies • series • anime • /menu shows everything[/dim][/{theme['primary']}]",
+                          no_wrap=True, overflow='ellipsis')
             notice = self._download_notice()
             if notice:
-                CONSOLE.print(f"[dim]{notice}[/dim]")
+                CONSOLE.print(f"[dim]{notice}[/dim]", no_wrap=True, overflow='ellipsis')
             custom_prompt = CustomPrompt(CONSOLE, theme, blink=self._motion())
 
             recent = RecentSearches()
@@ -1493,10 +1523,8 @@ class CinemaCLI(SettingsScreens):
                 continue
 
             if query.lower() in ('exit', 'quit', '/exit', '/quit'):
-                if not self.confirm_exit():
-                    continue
-                self.goodbye()
-                sys.exit(0)
+                self.leave()
+                continue
 
             if query.startswith('/'):
                 if not await self.handle_command(query):
@@ -1546,24 +1574,33 @@ class CinemaCLI(SettingsScreens):
 
     async def _browse_results(self, query, found):
         from .search import load_more
-        results, page, more, index = list(found.results), 1, found.more, 0
+        position = {'page': 1}
+
+        def load(known):
+            fresh, position['page'], more = load_more(scraper, query, known, position['page'])
+            return fresh, more
+        title = f'🔍 Results for "{query}"' if found.exact else f'🔍 No exact match for "{query}" · similar titles'
+        return await self._browse_titles(found.results, found.more, title, load, 'Esc: back to search')
+
+    async def _browse_titles(self, results, more, title, load, back):
+        """A list of titles that can grow; ``load(known)`` returns (new titles, more to come)."""
+        results, index = list(results), 0
         while True:
             entries = results + ([{'load_more': True}] if more else [])
-            count = f"{len(results)} {'match' if len(results) == 1 else 'matches'}"
+            count = f"{len(results)} {'title' if len(results) == 1 else 'titles'}"
             selected = self.run_fzf_objects(
                 entries, self._result_label, prompt="🎯 Select ❯ ",
-                title=escape(f'🔍 Results for "{query}"' if found.exact
-                             else f'🔍 No exact match for "{query}" · similar titles'),
-                header=f"{count} · Enter: open · Esc: back to search",
+                title=escape(title),
+                header=f"{count} · Enter: open · {back}",
                 initial_index=index,
             )
             if selected is None:
                 return NavigationOutcome.BACK
             if selected.get('load_more'):
-                loaded = await self._load_with_retry("Loading more results", load_more, scraper, query, results, page)
+                loaded = await self._load_with_retry("Loading more titles", load, results)
                 if loaded is None:
                     continue
-                fresh, page, more = loaded
+                fresh, more = loaded
                 index = len(results) if fresh else max(0, len(results) - 1)
                 results += fresh
                 continue
@@ -1588,7 +1625,7 @@ class CinemaCLI(SettingsScreens):
             return NavigationOutcome.BACK
 
         self.current_show_url = details.get('url') or show.get('url')
-        self._display_show_overview(details)
+        self._use_title(details)
 
         show_type = details.get('type')
         if show_type == 'movie':
@@ -1628,11 +1665,12 @@ class CinemaCLI(SettingsScreens):
                     f"Download · {quality_label(self._preference('download_quality'))}",
                     "Download with another quality",
                     "Remove from Watch Later" if saved else "Add to Watch Later",
+                    "Open page in browser",
                     "Back",
                 ],
-                title=escape(title), initial_index=index,
+                title=escape(title), initial_index=index, details=self._title_facts(),
             )
-            if action in (None, 6):
+            if action in (None, 7):
                 return NavigationOutcome.BACK
             index = action
             if action in (0, 1, 2):
@@ -1641,24 +1679,38 @@ class CinemaCLI(SettingsScreens):
                 await self.download_items([details])
             elif action == 4:
                 await self.download_items([details], pick_quality=True)
+            elif action == 6:
+                self.open_in_browser(url)
             elif saved:
                 self.watch_later.remove(watch_item)
             else:
                 self.watch_later.add(watch_item)
 
+    def open_in_browser(self, url):
+        """Show the title's page, with its story, where Arabic text displays correctly."""
+        import webbrowser
+        from urllib.parse import urlsplit
+        opened = urlsplit(str(url or '')).scheme in ('http', 'https') and webbrowser.open(url)
+        self._keep_screen()
+        if not opened:
+            self.run_fzf(['Back'], title='No browser could be opened', details=self._wrapped(url or ''))
+
     async def _play_with_retry(self, servers, title, **options):
         while True:
+            problem = None
             try:
                 result = await self.select_and_play(servers, title, **options)
             except Exception as exc:
                 logger.warning("Playback failed", exc_info=True)
-                self.log("⚠", escape(f"Playback failed: {exc}"), self.theme["error"])
+                problem = explain(exc)
                 result = PlaybackOutcome.FAILED
             if result != PlaybackOutcome.FAILED:
                 return result
             tried = getattr(self, '_failed_servers', [])
-            choice = self.run_fzf(["Try again", "Choose server", "Back"], title="Playback unavailable",
-                                  subtitle=f"Tried {', '.join(tried)}" if tried else None)
+            choice = self.run_fzf(["Try again", "Choose server", "Back"], title=problem[0] if problem else "This video could not be played",
+                                  subtitle=f"Tried {', '.join(tried)}" if tried else None,
+                                  details=self._wrapped(problem[1] if problem else
+                                                        "The servers may be busy. Try again, or choose another one."))
             if choice not in (0, 1):
                 return PlaybackOutcome.CANCELLED
             options = {**options, 'choose_server': choice == 1}
@@ -1774,51 +1826,10 @@ class CinemaCLI(SettingsScreens):
 
         return f"{badge} {ep_text}{status_str}"
 
-    def _display_show_overview(self, details):
-        title = clean_show_title(details.get("title", ""))
-        if not title:
-            title = details.get("title", "Untitled")
-
-        self.current_show_title = title
-        theme = self.theme
-
-        metadata = details.get('metadata', {}) or {}
-        year = metadata.get('year') or details.get('year')
-        rating = metadata.get('rating') or metadata.get('imdb_rating')
-        show_type = details.get('type', 'unknown').title()
-        quality = metadata.get('quality')
-        seasons = len(details.get('seasons', [])) if details.get('seasons') else None
-
-        type_emoji = "🎬" if show_type.lower() == 'movie' else "📺" if show_type.lower() == 'series' else "🎌"
-
-        parts = [f"[bold {theme['primary']}]{escape(title)}[/bold {theme['primary']}]"]
-
-        if year and str(year).lower() not in ('unknown', 'n/a'):
-            parts.append(f"📅 {year}")
-
-        if rating:
-            parts.append(f"[#daa520]⭐ {rating}[/#daa520]")
-
-        if quality:
-            parts.append(f"📀 {quality}")
-
-        parts.append(f"{type_emoji} {show_type}")
-
-        if seasons is not None and show_type.lower() != "movie":
-            parts.append(f"📂 {seasons} Seasons")
-
-        info = " • ".join(parts)
-        CONSOLE.print(info)
-
-        description = (details.get('description') or details.get('story') or "").strip()
-        if description:
-            CONSOLE.print(Text(description[:200] + "..." if len(description) > 200 else description, style="dim"))
-        CONSOLE.print("")
-
-        self.current_overview_panel = Group(
-            Text.from_markup(info),
-            Text(description[:200] + "..." if len(description) > 200 else description, style="dim") if description else Text("")
-        )
+    def _use_title(self, details):
+        """Make one title current; its facts are shown above its menus."""
+        self.current_show_title = clean_show_title(details.get("title", "")) or details.get("title", "Untitled")
+        self.current_details = details
 
     def _motion(self):
         return self._preference('animations') and not getattr(self, 'no_animation', False)
@@ -1842,10 +1853,10 @@ class CinemaCLI(SettingsScreens):
                 if result:
                     return result
             except Exception as exc:
-                error = str(exc)
-            message = f"{label}: {error}" if error else (empty_message or "Nothing available.")
-            if self.run_fzf(["Retry", "Back"], title=label, subtitle=message,
-                            header="Retry this step or return to the previous screen") != 0:
+                logger.warning("%s failed: %s", label, exc)
+                error = explain(exc)
+            what, advice = error or (empty_message or "Nothing is listed here right now.", "")
+            if self.run_fzf(["Retry", "Back"], title=escape(what), details=self._wrapped(advice)) != 0:
                 return None
 
     async def handle_series(self, details):
@@ -1862,9 +1873,11 @@ class CinemaCLI(SettingsScreens):
                 def fmt_season(s):
                     return s.get("display_label") or f"Season {s.get('season_number', '?')}"
 
+                page = {'display_label': '🌐 Open page in browser'}
                 selected = self.run_fzf_objects(
-                    seasons,
+                    seasons + [page],
                     fmt_season,
+                    details=self._title_facts(),
                     prompt="📂 Season ❯ ",
                     title=escape(self.current_show_title),
                     header="Select a season · Esc: back",
@@ -1872,6 +1885,10 @@ class CinemaCLI(SettingsScreens):
                 )
                 if selected is None:
                     return NavigationOutcome.BACK
+                if selected is page:
+                    season_index = len(seasons)
+                    self.open_in_browser(getattr(self, 'current_show_url', None))
+                    continue
                 season_index = seasons.index(selected)
 
             outcome = await self.handle_season_episodes(selected, seasons)
@@ -1880,7 +1897,8 @@ class CinemaCLI(SettingsScreens):
             if len(seasons) == 1:
                 return NavigationOutcome.BACK
 
-    async def handle_season_episodes(self, selected_season, all_seasons=None):
+    async def handle_season_episodes(self, selected_season, all_seasons=None, start_url=None):
+        """The episode list of one season. ``start_url`` plays that episode first."""
         season_label = selected_season.get("display_label") or f"Season {selected_season.get('season_number', '?')}"
         episodes = await self._load_with_retry(
             "Loading episodes", scraper.fetch_season_episodes, selected_season,
@@ -1899,9 +1917,13 @@ class CinemaCLI(SettingsScreens):
             (i for i, episode in enumerate(episodes) if episode.get("url") == previous_url), 0
         )
 
+        wanted = canonical_content_url(start_url) if start_url else None
+        start = next((episode for episode in episodes
+                      if wanted and canonical_content_url(episode.get("url") or "") == wanted), None)
         while True:
             badge = self._download_badges()
-            selected = self.run_fzf_objects(
+            selected, start = start, None
+            selected = selected or self.run_fzf_objects(
                 episodes,
                 lambda episode: self._format_episode_label(episode) + badge(episode),
                 prompt="🎬 Episode ❯ ",
@@ -1910,6 +1932,7 @@ class CinemaCLI(SettingsScreens):
                        "m: multi-select · Esc: back",
                 initial_index=self.current_episode_index,
                 shortcuts={'d': 'download', 'm': 'batch-download', 'ctrl-o': 'options'},
+                details=self._title_facts(),
             )
             if selected is None:
                 return NavigationOutcome.BACK
@@ -1956,10 +1979,13 @@ class CinemaCLI(SettingsScreens):
                 "Choose server",
                 f"Download · {quality_label(self._preference('download_quality'))}",
                 "Download with another quality",
+                "Open page in browser",
                 "Back",
             ],
             title=escape(f"{self.current_show_title} · Episode {number}"),
         )
+        if choice == 5:
+            self.open_in_browser(episode.get('url'))
         if choice in (3, 4):
             await self.download_items([episode], season, **({'pick_quality': True} if choice == 4 else {}))
         return {0: {}, 1: {'pick_quality': True}, 2: {'choose_server': True}}.get(choice)
@@ -2269,6 +2295,8 @@ class CinemaCLI(SettingsScreens):
         """Play one file or link. ``start_at`` skips the resume question."""
         theme = self.theme
         self._last_playback = None
+        if not self.player_ready():
+            return PlaybackOutcome.CANCELLED
         season = (self.current_season or {}) if ep_num is not None else {}
         prog = self.history.get_progress(
             self.current_show_title,
@@ -2341,6 +2369,7 @@ class CinemaCLI(SettingsScreens):
                 ),
             )
             if saved_prog.status == WatchStatus.COMPLETED:
+                self.next_up.remember(saved_prog, self.current_season, self.current_episodes or [])
                 self.log("👁️", f"Marked as Watched ({int(saved_prog.progress_pct)}%)", f"bold {theme['primary']}")
             else:
                 pos_fmt = format_seconds(saved_prog.time_pos)

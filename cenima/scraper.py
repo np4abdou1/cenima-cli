@@ -613,6 +613,22 @@ class TopCinemaScraper:
         query['key'] = 'episodes'
         return parts._replace(query=urlencode(query), fragment='').geturl()
 
+    def get_category(self, path: str) -> Dict:
+        """One page of a catalogue list as {"results": [...], "next": path or None}."""
+        response = self._request("GET", self.base_url + quote(path, safe="/?=&%"))
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        listing = soup.select_one(".Posts--List")
+        if listing is None:
+            raise ValueError("The list layout was not recognized.")
+        page = re.search(r"/page/(\d+)", path)
+        wanted = str(int(page.group(1)) + 1 if page else 2)
+        link = next((a for a in soup.select(".page-numbers a[href], a.page-numbers[href]")
+                     if re.search(rf"/page/{wanted}(?:/|$)", urlparse(a["href"]).path)), None)
+        target = urlparse(link["href"]) if link else None
+        return {"results": self._search_results(listing.select(".Small--Box")),
+                "next": unquote(target.path) + (f"?{target.query}" if target.query else "") if target else None}
+
     def get_latest_movies(self) -> List[Dict]:
         return self._latest_added('movie')
 
@@ -925,23 +941,11 @@ class TopCinemaScraper:
         if synopsis_elem:
             metadata["synopsis"] = clean_text(synopsis_elem.get_text())
         
-        rating_elem = soup.find(string=re.compile("IMDb", re.IGNORECASE))
-        if rating_elem:
-            parent = rating_elem.find_parent()
-            if parent:
-                rating_text = clean_text(parent.get_text())
-                match = re.search(r'(\d+(?:\.\d+)?)', rating_text)
-                if match:
-                    metadata["imdb_rating"] = float(match.group(1))
-        
-        year_elem = soup.find(string=re.compile("سنة|year", re.IGNORECASE))
-        if year_elem:
-            parent = year_elem.find_parent()
-            if parent:
-                year_text = clean_text(parent.get_text())
-                match = re.search(r'(\d{4})', year_text)
-                if match:
-                    metadata["year"] = int(match.group(1))
+        # Only the title's own rating box; other "IMDb" texts belong to menus and other titles.
+        rating_elem = soup.select_one(".imdbR")
+        match = re.search(r'\d+(?:\.\d+)?', rating_elem.get_text(" ")) if rating_elem else None
+        if match and 0 < float(match.group()) <= 10:
+            metadata["imdb_rating"] = float(match.group())
         
         tax = soup.find('ul', class_='RightTaxContent')
         if tax:
@@ -958,7 +962,7 @@ class TopCinemaScraper:
             for li in tax.find_all('li'):
                 key_el = li.find('span')
                 if key_el:
-                    raw_key = key_el.get_text(strip=True).replace(':', '')
+                    raw_key = clean_text(key_el.get_text().replace(':', ''))
                     key = key_mapping.get(raw_key)
                     
                     if key:
@@ -970,9 +974,10 @@ class TopCinemaScraper:
                                 val_text = ", ".join(links)
                             else:
                                 val_text = links[0]
-                                metadata[key] = val_text
+                                # "1080p WEB-DL" and "720p WEB-DL" are separate links.
+                                metadata[key] = ", ".join(links) if key == "quality" else val_text
                         else:
-                            val_text = li.get_text(strip=True).replace(raw_key, '').replace(':', '').strip()
+                            val_text = clean_text(li.get_text(" ").replace(key_el.get_text(), ''))
                             metadata[key] = val_text
                         
                         if key == "release_year" and "year" not in metadata:
@@ -1254,6 +1259,7 @@ class TopCinemaScraper:
     def get_servers(self, content_id: str, referer: str, max_servers: int = 10) -> List[Dict]:
         servers = []
         seen_urls = set()
+        answered, failure = False, None
         
         referer = self._normalize_url_domain(referer)
         # Parse genuine direct download/streaming server links from the /download/ page (VideoTube, UpDown, etc.)
@@ -1268,6 +1274,7 @@ class TopCinemaScraper:
         for dl_url in dl_candidates:
             try:
                 resp_page = self._request("GET", dl_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+                answered = answered or resp_page.status_code == 200
                 if resp_page.status_code == 200:
                     soup_page = BeautifulSoup(resp_page.text, "html.parser")
                     download_anchors = soup_page.select("a.downloadsLink")
@@ -1289,14 +1296,17 @@ class TopCinemaScraper:
                                 "video_url": None  # Resolved lazily or during health check
                             })
                         break
-            except Exception:
-                pass
+                else:
+                    failure = f"HTTP {resp_page.status_code}"
+            except Exception as exc:
+                failure = exc
 
         # Fallback: scrape /watch/ AJAX server list if /download/ yielded no servers
         if not servers:
             watch_url = f"{clean_base}/watch/"
             try:
                 w_resp = self._request("GET", watch_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+                answered = answered or w_resp.status_code == 200
                 if w_resp.status_code == 200:
                     w_soup = BeautifulSoup(w_resp.text, "html.parser")
                     cid = content_id or self._extract_content_id(watch_url, w_soup)
@@ -1331,9 +1341,12 @@ class TopCinemaScraper:
                                     })
                         except Exception:
                             continue
-            except Exception:
-                pass
+            except Exception as exc:
+                failure = exc
         
+        if not servers and not answered and failure is not None:
+            # "No servers" would be wrong: the site never answered.
+            self.last_error = f"Failed to load servers: {failure}"
         return servers
     
     def _extract_content_id(self, url: str, soup: Optional[BeautifulSoup] = None) -> Optional[str]:

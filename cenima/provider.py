@@ -62,7 +62,7 @@ class ProviderFallback:
         return address if isinstance(address, str) else id(provider)
 
     def call(self, operation, *args, url=None, **kwargs):
-        last_error = None
+        last_error, reported = None, None
         asked = set()
         started = time.monotonic()
         for base in self._bases(url):
@@ -73,6 +73,7 @@ class ProviderFallback:
                 if self._address(provider) in asked:
                     continue
                 asked.add(self._address(provider))
+                provider.last_error = None
                 result = getattr(provider, operation)(*args, **kwargs)
                 asked.add(self._address(provider))
                 self.failed.discard(base)
@@ -80,11 +81,16 @@ class ProviderFallback:
                 # An empty search is an answer, not a reason to ask every mirror.
                 if result or operation in ('search', 'search_page'):
                     return result
+                # Some lookups return nothing and only note why.
+                note = getattr(provider, 'last_error', None)
+                reported = note if isinstance(note, str) else reported
             except Exception as exc:
                 last_error = exc
                 self.failed.add(base)
         if last_error:
             raise last_error
+        if reported:
+            raise RuntimeError(reported)
         return None
 
     def search(self, query, **kwargs):

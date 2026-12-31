@@ -24,6 +24,10 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 
 - Classic ASCII art welcome screen with native `fzf` picker (and `RichPicker` fallback)
 - Movies, seasons, episodes, and latest-added catalogs
+- `/browse` for top rated, Netflix, movies, series, Asian and anime lists, and `/menu` for every action
+- Rating, year, length, genres and cast above each title
+- The next episode offered on the home screen after you finish one
+- A short setup on first run that can install missing programs after asking
 - Choose the quality for streaming and downloads, with file sizes where the server lists them
 - Automatic change to the next server, continuing at the same position
 - Resume watching from the home screen, and recent watch history
@@ -99,7 +103,10 @@ brew install mpv ffmpeg yt-dlp
 .venv/bin/cinema-cli
 ```
 
-Native tools are not installed automatically. Use `/doctor` to check Python,
+The first start opens a short setup: it shows which programs are missing, and asks for
+your preferred quality and download folder. A program is only installed after you agree
+to the command shown (`winget` on Windows, `brew` on macOS, `pip` for yt-dlp). On Linux
+the command to run is shown instead. `/setup` opens it again. Use `/doctor` to check Python,
 mpv, yt-dlp, FFmpeg, ffprobe, aria2c, config directory, and download directory.
 
 ## Run
@@ -138,8 +145,10 @@ returns while in a menu. Inside text fields, `b` remains ordinary text.
 
 | Command | Shortcut | Purpose |
 | --- | --- | --- |
+| `/menu` | `/m` | Every action in one list |
+| `/browse` | `/b` | Top rated, Netflix, movies, series, Asian and anime |
 | `/history` | `/h` | Recent watch history |
-| `/continue` | `/c` | Continue the latest unfinished title |
+| `/continue` | `/c` | Continue the latest title, or its next episode |
 | `/1` `/2` `/3` | | Continue a title listed on the home screen |
 | `/library` | `/l` | Play, re-download, or remove downloaded shows and movies |
 | `/downloads` | `/d` | Live progress, retry, cancel, clean up |
@@ -147,11 +156,16 @@ returns while in a menu. Inside text fields, `b` remains ordinary text.
 | `/last-eps` | `/le` | Latest episode additions |
 | `/last-mv` | `/lm` | Latest movie additions |
 | `/settings` | `/s` | Streaming, player, subtitles, downloads, theme, privacy, backup |
-| `/doctor` | `/do` | Environment diagnostics |
+| `/doctor` | `/do` | Check for problems and fix missing programs |
+| `/setup` | | Setup assistant |
 | `/folder` | `/f` | Open the media folder |
 | `/theme` | `/theme` | Terminal theme |
 | `/export-settings` | `/x` | Export redacted settings |
 | `/import-settings` | `/i` | Import validated settings |
+
+The app stays on one full-screen page, and long lists scroll inside it. Facts above a
+title are in English because many terminals cannot draw Arabic correctly; **Open page in
+browser** shows the story on the site.
 
 Exact and close matches come first. When nothing matches, similar titles are
 suggested, so `yelowstone` finds Yellowstone. `↑` on the search line recalls earlier
@@ -210,6 +224,7 @@ State is stored in:
 - `~/.config/cenima-cli/history.json`
 - `~/.config/cenima-cli/searches.json`
 - `~/.config/cenima-cli/watch_later.json`
+- `~/.config/cenima-cli/next_up.json`
 - `~/.config/cenima-cli/media.sqlite3`
 - `~/.config/cenima-cli/logs/cenima.log`
 

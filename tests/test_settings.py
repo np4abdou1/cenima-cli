@@ -202,7 +202,7 @@ def test_home_offers_the_latest_unfinished_item_of_each_title(app):
     watch(app, 'Movie', 400)
     watch(app, 'Finished', 200, episode='1')
     watch(app, 'Finished', 990, episode='2')
-    assert [item.show_title for item in app._continue_watching()] == ['Movie', 'Show']
+    assert [item.show_title for item, _ in app._home_entries()] == ['Movie', 'Show']
     lines = app._continue_lines()
     assert len(lines) == 3 and '/2' in lines[2] and 'S1E1' in lines[2]
     app.resume_progress = AsyncMock()

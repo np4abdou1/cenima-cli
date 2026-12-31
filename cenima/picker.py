@@ -139,11 +139,12 @@ class RichPicker:
         self, items: List[Any], format_func: Callable[[Any], str],
         title: str = "", subtitle: str = "", *, initial_index: int = 0,
         shortcuts=None, multi: bool = False, refresh_items=None, item_key=None,
-        header: Optional[Callable[[], str]] = None,
+        header: Optional[Callable[[], str]] = None, details: Optional[List[str]] = None,
     ) -> Any:
         if not items:
             return [] if multi else None
         items = list(items)
+        details = list(details or [])
         selected = max(0, min(initial_index, len(items) - 1))
         offset = 0
         filter_mode, filter_query = False, ""
@@ -169,6 +170,9 @@ class RichPicker:
                 table.add_row(*(cells + [Text("")] if scrolling else cells))
             elif subtitle:
                 cells = [Text(subtitle.replace("\n", " "), style="dim", no_wrap=True)]
+                table.add_row(*(cells + [Text("")] if scrolling else cells))
+            for line in details:
+                cells = [safe_renderable_text(line, False, self.theme["primary"])]
                 table.add_row(*(cells + [Text("")] if scrolling else cells))
             if header:
                 text = safe_renderable_text(header(), False, self.theme["primary"])
@@ -226,7 +230,7 @@ class RichPicker:
                 indices = filtered()
                 selected = max(0, min(selected, len(indices) - 1))
                 page_size = max(1, self.console.size.height -
-                                (5 if subtitle or filter_mode else 3) - bool(header))
+                                (5 if subtitle or filter_mode else 3) - bool(header) - len(details))
                 offset = max(0, min(offset, max(0, len(indices) - page_size)))
                 if selected < offset:
                     offset = selected

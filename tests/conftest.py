@@ -4,6 +4,8 @@ import os
 import shutil
 import tempfile
 
+import pytest
+
 _state = tempfile.mkdtemp(prefix='cenima-tests-')
 os.environ['CENIMA_CONFIG_DIR'] = _state
 
@@ -15,3 +17,9 @@ def _cleanup():
 
 
 atexit.register(_cleanup)
+
+
+@pytest.fixture(autouse=True)
+def player_is_installed(monkeypatch):
+    """Tests replace the player itself, so a machine without mpv must behave the same."""
+    monkeypatch.setattr('cenima.cli.CinemaCLI.check_deps', lambda self: True)

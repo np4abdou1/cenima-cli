@@ -242,7 +242,7 @@ def test_quality_chosen_for_one_episode_is_kept_for_the_next(app):
 def test_movie_page_stays_open_after_an_action(app):
     app.download_items, app.watch_later = AsyncMock(), Mock()
     app.watch_later.contains.return_value = False
-    app.run_fzf = Mock(side_effect=[3, 4, 5, 6])
+    app.run_fzf = Mock(side_effect=[3, 4, 5, 7])
     details = {'title': 'Dune', 'url': 'u', 'servers': [TUBE]}
     assert asyncio.run(app.handle_movie(details)) == NavigationOutcome.BACK
     assert [call.kwargs for call in app.download_items.await_args_list] == [{}, {'pick_quality': True}]
