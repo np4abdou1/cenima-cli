@@ -162,11 +162,11 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('In queue', badge({'url': 'https://catalog.test/q'}))
         self.assertEqual(badge({'url': 'https://catalog.test/other'}), '')
 
-    def test_sizes_and_control_shortcuts(self):
+    def test_sizes_and_letter_shortcuts(self):
         self.assertEqual([format_size(value) for value in (0, 2048, 5 * 1024**2, 3 * 1024**3)],
                          ['0 B', '2 KB', '5 MB', '3.0 GB'])
         picker = RichPicker(Console(file=io.StringIO(), force_terminal=True, width=40, height=10),
                             {'primary': 'cyan', 'accent': 'blue'})
-        with patch('cenima.picker.raw_terminal'), patch('cenima.picker.read_key', side_effect=['\x0f']):
-            result = picker.pick(['a'], str, shortcuts={'ctrl-o': 'options'})
+        with patch('cenima.picker.raw_terminal'), patch('cenima.picker.read_key', side_effect=['O']):
+            result = picker.pick(['a'], str, shortcuts={'o': 'options'})
         self.assertEqual((result.action, result.index), ('options', 0))

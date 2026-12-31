@@ -23,7 +23,7 @@ from rich.console import Console, Group
 from rich.text import Text
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
 from rich.table import Table
-from rich.markup import escape
+from rich.markup import MarkupError, escape
 from rich.cells import cell_len, set_cell_size
 
 from .scraper import TopCinemaScraper, clean_show_title
@@ -234,7 +234,6 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         self.history = HistoryManager()
         from .watch_later import WatchLaterStore
         self.watch_later = WatchLaterStore()
-        self.picker_hint = "↑↓ navigate • Enter select • Esc back"
         self.current_show_title = ""
         self.current_details = {}
         self.current_episodes = []
@@ -299,8 +298,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         if not waiting + active:
             return None
         if hasattr(self, '_download_worker') and self._download_worker.is_running():
-            return f'⬇ {active} downloading · {waiting} waiting · /downloads'
-        return f'⏸ {waiting + active} unfinished downloads · /downloads to resume'
+            return f'{active} downloading · {waiting} waiting · /downloads'
+        return f'{waiting + active} unfinished downloads · /downloads to resume'
 
     def confirm_exit(self):
         """Quitting pauses downloads, so say so before it happens."""
@@ -323,8 +322,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
     def check_deps(self):
         return bool(shutil.which("mpv"))
 
-    def log(self, emoji: str, message: str, style: str = "dim"):
-        CONSOLE.print(f"[{style}]{emoji} {message}[/{style}]")
+    def log(self, message: str, style: str = "dim"):
+        CONSOLE.print(f"[{style}]{message}[/{style}]")
 
     def _banner_renderable(self, available_height):
         theme = self.theme
@@ -428,7 +427,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         CONSOLE.clear()
         theme = self.theme
         CONSOLE.print(Text(GOODBYE_ART, style=theme['primary']))
-        CONSOLE.print("[dim]Thanks for watching with cenima-cli! 🎬[/dim]\n")
+        CONSOLE.print("[dim]Thanks for watching with cenima-cli![/dim]\n")
 
     @staticmethod
     def _keep_screen():
@@ -445,7 +444,54 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         return [escape(line) for line in textwrap.wrap(str(text), width=max(20, CONSOLE.width - 8))]
 
     def _title_facts(self):
-        return fact_lines(getattr(self, 'current_details', None))
+        return fact_lines(getattr(self, 'current_details', None), CONSOLE.height >= 30)
+
+    def _color(self, name):
+        return self.theme.get(name, 'cyan') if getattr(self, 'config', None) else 'cyan'
+
+    @staticmethod
+    def _roomy():
+        """Blank lines are only worth it when the list still has space."""
+        return CONSOLE.height >= 24
+
+    def _key_lines(self, hints):
+        """'Enter: play' style hints side by side, continued on a new line instead of being cut."""
+        lines, used, room = [], 0, max(20, CONSOLE.width - 12)
+        for hint in hints:
+            key, _, action = hint.partition(': ')
+            size = cell_len(f'{key} {action}') + 4
+            if not lines or used + size > room:
+                lines.append('')
+                used = 0
+            lines[-1] += ('    ' if lines[-1] else '') + f"[bold {self._color('secondary')}]{escape(key)}[/] {escape(action)}"
+            used += size
+        return lines
+
+    def _above_list(self, subtitle, header, notice, details, filterable):
+        """Information, facts and keys as separate blocks of markup lines."""
+        def plain(text):
+            text = getattr(text, 'renderable', text)
+            try:
+                return text.plain if isinstance(text, Text) else Text.from_markup(str(text)).plain
+            except MarkupError:
+                return str(text)
+        parts = [part for text in (subtitle, header, notice) if text for part in plain(text).replace('\n', ' ').split(' · ')]
+        keys = [part for part in parts if re.match(r'(?:Enter|Esc|Tab|[a-z]): ', part)]
+        info = ' · '.join(part for part in parts if part not in keys)
+        if not any(part.startswith('Enter') for part in keys):
+            keys.insert(0, 'Enter: select')
+        if not any(part.startswith('Esc') for part in keys):
+            keys.append('Esc: back')
+        if filterable:
+            keys.insert(len(keys) - keys[-1].startswith('Esc'), '/: filter')
+        height, roomy = CONSOLE.height, self._roomy()
+        blocks = [self._wrapped(info)[:3], list(details or [])[:max(0, height - 14)],
+                  self._key_lines(keys) if height >= 12 else []]
+        lines = []
+        for block in blocks:
+            if block:
+                lines += block + ([' '] if roomy else [])
+        return lines
 
     def run_fzf(
         self,
@@ -465,8 +511,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             return [] if multi else None
 
         CONSOLE.clear()
-        # The list itself always keeps some room on small terminals.
-        details = list(details or [])[:max(0, CONSOLE.height - 12)]
+        letters = [key for key in shortcuts or {} if len(key) == 1]
+        above = self._above_list(subtitle, header, notice, details, bool(letters))
 
         if shutil.which("fzf"):
             try:
@@ -481,6 +527,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                     "--info=inline",
                     "--ansi",
                 ]
+                if self._roomy():
+                    cmd.append("--padding=1,2")
                 if multi:
                     cmd.append("--multi")
                 if initial_index:
@@ -491,11 +539,19 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                     if action != 'toggle-all'
                 }
                 if shortcuts:
-                    if expected_shortcuts:
-                        cmd.append("--expect=" + ",".join(expected_shortcuts))
                     for key, action in shortcuts.items():
-                        if multi and action == 'toggle-all':
-                            cmd.append(f"--bind={key}:toggle-all")
+                        does = "toggle-all" if action == 'toggle-all' else f"print({key})+accept-non-empty"
+                        # Capital letters do the same, so Caps Lock is not a trap.
+                        for name in dict.fromkeys((key, key.upper() if len(key) == 1 else key)):
+                            cmd.append(f"--bind={name}:{does}")
+                if letters:
+                    # Typing (or "/") turns the letters back into text, so "house" does not
+                    # press "o"; an arrow key ends the typing.
+                    names = ",".join(dict.fromkeys(letters + [key.upper() for key in letters]))
+                    cmd += [f"--bind=/:unbind({names},/)+change-prompt(Filter ❯ )",
+                            f"--bind=change:unbind({names},/)",
+                            f"--bind=down:down+rebind({names},/)", f"--bind=up:up+rebind({names},/)"]
+                cmd += ["--bind=enter:accept-non-empty", "--color=header:-1"]
 
                 def to_plain(text_str: str) -> str:
                     try:
@@ -505,30 +561,18 @@ class CinemaCLI(SettingsScreens, GuideScreens):
 
                 def to_ansi(text_str: str) -> str:
                     try:
-                        temp_c = Console(force_terminal=True, color_system="truecolor")
+                        temp_c = Console(force_terminal=True, color_system="truecolor", width=1000)
                         with temp_c.capture() as capture:
                             temp_c.print(Text.from_markup(str(text_str)), end="")
                         return capture.get()
                     except Exception:
                         return to_plain(text_str)
 
-                header_parts = []
-                if title:
-                    header_parts.append(to_plain(title))
-                if subtitle:
-                    header_parts.append(to_plain(subtitle))
-                if header:
-                    header_parts.append(to_plain(header))
-                if notice is not None:
-                    notice_text = getattr(notice, "renderable", notice)
-                    if isinstance(notice_text, Text):
-                        header_parts.append(notice_text.plain.replace("\n", " · "))
-                    elif isinstance(notice_text, str):
-                        header_parts.append(to_plain(notice_text))
-
-                header_lines = [' · '.join(p for p in header_parts if p)] + [to_ansi(line) for line in details]
-                if any(header_lines):
-                    cmd.append("--header=" + "\n".join(line for line in header_lines if line))
+                header_lines = ([f"[bold {self._color('primary')}]{escape(to_plain(title))}[/]"] if title else []) + above
+                if self._roomy():
+                    header_lines.insert(0, ' ')
+                if header_lines:
+                    cmd.append("--header=" + "\n".join(to_ansi(line) for line in header_lines))
 
                 ansi_items = [to_ansi(str(item)) for item in items]
                 input_data = "\n".join([f"{i+1}. {item}" for i, item in enumerate(ansi_items)])
@@ -554,8 +598,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                         self._keep_screen()
 
                 if proc.returncode == 0 and out.strip():
-                    lines = out.splitlines()
-                    pressed = lines.pop(0) if expected_shortcuts else ""
+                    lines = [line for line in out.splitlines() if line.strip()]
+                    pressed = lines.pop(0) if lines[0] in expected_shortcuts else ""
                     indices = []
                     for selected_line in lines:
                         match = re.match(r"^(\d+)\.", selected_line)
@@ -582,11 +626,10 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             items,
             format_func=lambda x: str(x),
             title=title or "",
-            subtitle=" · ".join(part for part in (subtitle, header) if part),
             initial_index=initial_index,
             shortcuts=shortcuts,
             multi=multi,
-            details=details,
+            details=above,
         )
 
     def run_fzf_objects(
@@ -729,10 +772,10 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 return
             selected = self.run_fzf_objects(
                 items,
-                lambda item: f"📌 {escape(item.get('title') or item.get('show_title') or 'Untitled')} ({item.get('episode_number') or 'Movie'})",
-                prompt="📌 Watch Later ❯ ",
-                title="📌 Watch Later",
-                subtitle="Enter opens saved catalog page",
+                lambda item: f"{escape(item.get('title') or item.get('show_title') or 'Untitled')} ({item.get('episode_number') or 'Movie'})",
+                prompt="Watch Later ❯ ",
+                title="Watch Later",
+                header="Enter: open · Esc: back",
             )
             if selected is None:
                 return
@@ -759,9 +802,9 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             more, items = len(items) > limit, items[:limit]
             entries = items + ([None] if more else [])
             choice = self.run_fzf(
-                [self._history_label(item) if item else '[dim]⤓ Show older entries…[/]' for item in entries],
-                prompt="🕒 History ❯ ",
-                title="🕒 Recent Watch History",
+                [self._history_label(item) if item else '[dim]Show older entries…[/]' for item in entries],
+                prompt="History ❯ ",
+                title="Recent Watch History",
                 header="Enter: actions · Esc: back",
                 initial_index=min(index, len(entries) - 1),
             )
@@ -774,14 +817,14 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 continue
             action = self.run_fzf(
                 [
-                    "▶️ Watch again" if selected.status == WatchStatus.COMPLETED
-                    else f"▶️ Resume from {format_seconds(selected.time_pos)}",
-                    "🔍 Open the title's page",
-                    "✕ Remove from history",
-                    "🗑️ Clear all watch history",
+                    "Watch again" if selected.status == WatchStatus.COMPLETED
+                    else f"Resume from {format_seconds(selected.time_pos)}",
+                    "Open the title's page",
+                    "Remove from history",
+                    "Clear all watch history",
                     "Back",
                 ],
-                title=f"🕒 {escape(selected.show_title)}",
+                title=f"{escape(selected.show_title)}",
             )
             if action == 0:
                 await self.resume_progress(selected)
@@ -797,7 +840,6 @@ class CinemaCLI(SettingsScreens, GuideScreens):
     @staticmethod
     def _history_label(item):
         watched = item.status == WatchStatus.COMPLETED or item.progress_pct >= COMPLETED_THRESHOLD * 100
-        badge = "👁️" if watched else "⏳" if item.status == WatchStatus.IN_PROGRESS else "📺"
         detail = ""
         if item.season_number or item.episode_number:
             detail = " — " + (f"S{item.season_number}" if item.season_number else "") + (
@@ -808,7 +850,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         if item.duration > 0 and not watched:
             progress = (f" [yellow]{int(item.progress_pct)}% · {format_seconds(item.time_pos)}"
                         f"/{format_seconds(item.duration)}[/]")
-        return f"{badge} [b]{escape(item.show_title)}[/]{escape(detail)}{progress}"
+        return f"[b]{escape(item.show_title)}[/]{escape(detail)}{progress}"
 
     @property
     def next_up(self):
@@ -878,16 +920,16 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                     year_str = f" ({year})" if year and str(year).lower() != 'n/a' else ""
                     quality = (item.get('metadata') or {}).get('quality')
                     q_str = f" [{quality}]" if quality else ""
-                    return f"🎬 {escape(clean_t)}{year_str}{q_str}"
+                    return f"{escape(clean_t)}{year_str}{q_str}"
                 season = str(item.get('season_number') or '?').zfill(2)
                 episode = self._normalize_episode_number(item['episode_number']).zfill(2)
                 quality = (item.get('metadata') or {}).get('quality') or 'Unknown'
-                return f"📺 {escape(item['show_title'])} · S{season}E{episode} [{escape(str(quality))}]"
+                return f"{escape(item['show_title'])} · S{season}E{episode} [{escape(str(quality))}]"
 
             selected = self.run_fzf_objects(
                 items, format_item, title=label,
                 subtitle=('Newest added episode per show' if kind == 'episode' else 'Provider added order') +
-                         ' · Enter actions · Esc back',
+                         ' · Enter: actions · Esc: back',
                 initial_index=index,
             )
             if selected is None:
@@ -1052,8 +1094,8 @@ class CinemaCLI(SettingsScreens, GuideScreens):
 
     @staticmethod
     def _library_state(row):
-        return {'missing': '[red]✗ File deleted[/]', 'changed': '[yellow]⚠ File changed[/]',
-                'offline': '[yellow]⚠ Drive or folder not connected[/]'}.get(row.get('state'), '[red]✗ Unavailable[/]')
+        return {'missing': '[red]✗ File deleted[/]', 'changed': '[yellow]File changed[/]',
+                'offline': '[yellow]Drive or folder not connected[/]'}.get(row.get('state'), '[red]✗ Unavailable[/]')
 
     def _library_label(self, row, watched, title=None):
         title = escape(title or row['download_title'])
@@ -1067,19 +1109,19 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             details.append(time.strftime('%Y-%m-%d', time.localtime(row['updated'])))
         progress = watched(row)
         if progress and (progress.status == WatchStatus.COMPLETED or progress.progress_pct >= 85):
-            details.append('[green]👁 Watched[/]')
+            details.append('[green]Watched[/]')
         elif progress and progress.status == WatchStatus.IN_PROGRESS:
-            details.append(f'[yellow]⏳ {int(progress.progress_pct)}%[/]')
+            details.append(f'[yellow]{int(progress.progress_pct)}%[/]')
         return f"{title} · " + ' · '.join(details)
 
     def _library_entry_label(self, entry, watched):
         if 'forget' in entry:
-            return f"🧹 Remove {len(entry['forget'])} entries whose files were deleted"
+            return f"Remove {len(entry['forget'])} entries whose files were deleted"
         if 'episodes' not in entry:
-            return ('🎬 ' if entry.get('content_type') != 'series' else '📺 ') + self._library_label(entry, watched)
+            return self._library_label(entry, watched)
         ready = [row for row in entry['episodes'] if row['available']]
         total = len(entry['episodes'])
-        text = f"📺 {escape(entry['group'])} · {len(ready)}/{total} episodes"
+        text = f"{escape(entry['group'])} · {len(ready)}/{total} episodes"
         return text + (f" · {format_size(sum(row.get('bytes') or 0 for row in ready))}" if ready
                        else ' · [red]✗ No files available[/]')
 
@@ -1103,12 +1145,12 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             selected = self.run_fzf_objects(
                 entries,
                 lambda entry: self._library_entry_label(entry, watched),
-                prompt="📁 Library ❯ ",
+                prompt="Library ❯ ",
                 title='Library',
                 subtitle=f"{len(ready)} ready to play · {format_size(sum(row.get('bytes') or 0 for row in ready))}",
-                header='Enter: open/play · Ctrl+O: options · Esc: back',
+                header='Enter: open · o: options · Esc: back',
                 initial_index=min(index, len(entries) - 1),
-                shortcuts={'ctrl-o': 'options'},
+                shortcuts={'o': 'options'},
             )
             options = isinstance(selected, PickerAction)
             if options:
@@ -1146,12 +1188,12 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             selected = self.run_fzf_objects(
                 episodes,
                 lambda row: self._library_label(row, watched),
-                prompt="🎬 Episode ❯ ",
+                prompt="Episode ❯ ",
                 title=escape(show['group']),
                 subtitle=f"{sum(row['available'] for row in episodes)}/{len(episodes)} episodes ready",
-                header='Enter: play · Ctrl+O: options · Esc: back',
+                header='Enter: play · o: options · Esc: back',
                 initial_index=min(index, len(episodes) - 1),
-                shortcuts={'ctrl-o': 'options'},
+                shortcuts={'o': 'options'},
             )
             options = isinstance(selected, PickerAction)
             if options:
@@ -1273,7 +1315,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                     'Back',
                 ],
                 title='Downloads',
-                subtitle=self._worker_error() or 'r: retry failed/cancelled · Esc: back',
+                subtitle=self._worker_error(), header='Enter: open · r: retry failed · Esc: back',
                 shortcuts={'r': 2},
             )
             if choice in (None, 5):
@@ -1336,7 +1378,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 jobs,
                 format_func=self._download_row,
                 title='Live downloads',
-                subtitle='Enter: actions · r: retry · c: cancel · x: remove · Esc: back',
+                details=self._key_lines(['Enter: actions', 'r: retry', 'c: cancel', 'x: remove', 'Esc: back']) + [' '],
                 header=self._download_row,
                 initial_index=next((i for i, job in enumerate(jobs)
                                     if job['status'] == 'running'),
@@ -1406,7 +1448,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 result = self.run_fzf(
                     lines or ['No diagnostics'],
                     title='Transfer failure',
-                    subtitle='r: retry · Enter / Esc: return',
+                    header='r: retry · Esc: back',
                     shortcuts={'r': 'retry'},
                 )
                 if isinstance(result, PickerAction):
@@ -1466,7 +1508,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             text = f"Automatic ({colors.get('source', 'System')})" if name == "auto" else name.title()
             return f"[{colors['primary']}]● {text}{'  ✓' if name == self.config.theme else ''}[/]"
 
-        choice = self.run_fzf([label(name) for name in names], prompt="🎨 Theme ❯ ", title="🎨 Theme",
+        choice = self.run_fzf([label(name) for name in names], prompt="Theme ❯ ", title="Theme",
                               initial_index=names.index(self.config.theme) if self.config.theme in names else 0)
         if choice is not None:
             self.save_setting('theme', names[choice])
@@ -1560,12 +1602,12 @@ class CinemaCLI(SettingsScreens, GuideScreens):
     @staticmethod
     def _result_label(item):
         if item.get('load_more'):
-            return "[dim]⤓ Load more results…[/]"
+            return "[dim]Load more results…[/]"
         if item['type'] == 'collection':
             count, rating = item.get('count'), (item.get('metadata') or {}).get('rating')
-            return (f"🎞 {escape(item['title'])}" + (f" [dim]· {count} movies[/]" if count else "")
+            return (f"{escape(item['title'])}" + (f" [dim]· {count} movies[/]" if count else "")
                     + (f" [gold1]★{rating}[/]" if rating else ""))
-        icon, color = {'movie': ('🎬', 'blue'), 'series': ('📺', 'magenta')}.get(item['type'], ('🎌', 'cyan'))
+        color = {'movie': 'blue', 'series': 'magenta'}.get(item['type'], 'cyan')
         metadata = item.get('metadata') or {}
         year = metadata.get('year')
         year_text = f" ({escape(str(year))})" if year and str(year).lower() != 'n/a' else ""
@@ -1576,7 +1618,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             name = str(metadata['quality']).upper()
             shade = 'red' if 'CAM' in name else 'cyan' if 'BLURAY' in name else 'green' if 'WEB' in name else 'white'
             quality_text = f" [{shade}]· {escape(str(metadata['quality']))}[/]"
-        return (f"{icon} [{color}]{item['type'].title().ljust(8)}[/]│ "
+        return (f"[{color}]{item['type'].title().ljust(8)}[/]│ "
                 f"{escape(clean_show_title(item['title']))}{year_text}{rating_text}{quality_text}")
 
     async def _browse_results(self, query, found):
@@ -1586,7 +1628,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         def load(known):
             fresh, position['page'], more = load_more(scraper, query, known, position['page'])
             return fresh, more
-        title = f'🔍 Results for "{query}"' if found.exact else f'🔍 No exact match for "{query}" · similar titles'
+        title = f'Results for "{query}"' if found.exact else f'No exact match for "{query}" · similar titles'
         return await self._browse_titles(found.results, found.more, title, load, 'Esc: back to search')
 
     async def _browse_titles(self, results, more, title, load, back, label=None):
@@ -1596,7 +1638,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             entries = results + ([{'load_more': True}] if more else [])
             count = f"{len(results)} {'title' if len(results) == 1 else 'titles'}"
             selected = self.run_fzf_objects(
-                entries, label or self._result_label, prompt="🎯 Select ❯ ",
+                entries, label or self._result_label, prompt="Select ❯ ",
                 title=escape(title),
                 header=f"{count} · Enter: open · {back}",
                 initial_index=index,
@@ -1821,16 +1863,13 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             season_part=(self.current_season or {}).get("season_part"),
         )
 
-        badge = "📺"
         status_str = ""
         if prog:
             if prog.status == WatchStatus.COMPLETED or prog.progress_pct >= 85.0:
-                badge = "👁️ "
-                status_str = " [green][Watched][/]"
+                status_str = "[green]Watched[/]"
             elif prog.status == WatchStatus.IN_PROGRESS and prog.progress_pct > 0:
-                badge = "⏳"
                 pos_fmt = format_seconds(prog.time_pos)
-                status_str = f" [yellow][{int(prog.progress_pct)}% · {pos_fmt}][/]"
+                status_str = f"[yellow]{int(prog.progress_pct)}% at {pos_fmt}[/]"
 
         if str(num_label).lower().startswith(("episode", "ep")):
             ep_text = num_label
@@ -1839,7 +1878,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         else:
             ep_text = str(num_label)
 
-        return f"{badge} {ep_text}{status_str}"
+        return f"{ep_text.ljust(14)}{status_str}" if status_str else ep_text
 
     def _use_title(self, details):
         """Make one title current; its facts are shown above its menus."""
@@ -1888,14 +1927,14 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 def fmt_season(s):
                     return s.get("display_label") or f"Season {s.get('season_number', '?')}"
 
-                page = {'display_label': '🌐 Open page in browser'}
+                page = {'display_label': 'Open page in browser'}
                 selected = self.run_fzf_objects(
                     seasons + [page],
                     fmt_season,
                     details=self._title_facts(),
-                    prompt="📂 Season ❯ ",
+                    prompt="Season ❯ ",
                     title=escape(self.current_show_title),
-                    header="Select a season · Esc: back",
+                    subtitle="Select a season",
                     initial_index=season_index,
                 )
                 if selected is None:
@@ -1941,12 +1980,12 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             selected = selected or self.run_fzf_objects(
                 episodes,
                 lambda episode: self._format_episode_label(episode) + badge(episode),
-                prompt="🎬 Episode ❯ ",
+                prompt="Episode ❯ ",
                 title=escape(f"{self.current_show_title} — {season_label}"),
-                header=f"{len(episodes)} episodes · Enter: play · Ctrl+O: quality and more · w: watched · "
-                       "d: download · m: multi-select · Esc: back",
+                subtitle=f"{len(episodes)} episodes",
+                header="Enter: play · o: options · w: watched · d: download · m: select several · Esc: back",
                 initial_index=self.current_episode_index,
-                shortcuts={'d': 'download', 'm': 'batch-download', 'w': 'watched', 'ctrl-o': 'options'},
+                shortcuts={'d': 'download', 'm': 'batch-download', 'w': 'watched', 'o': 'options'},
                 details=self._title_facts(),
             )
             if selected is None:
@@ -2040,7 +2079,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             known = self.media_store.library_status()
         except (OSError, sqlite3.Error):
             known = {}
-        labels = {'available': ' [green]✓ Downloaded[/]', 'active': ' [cyan]⬇ In queue[/]'}
+        labels = {'available': ' [green]✓ Downloaded[/]', 'active': ' [cyan]In queue[/]'}
         return lambda episode: labels.get(known.get(canonical_content_url(str(episode.get('url') or ''))), '')
 
     async def download_episode_batch(self, episodes, season):
@@ -2049,9 +2088,9 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         formatted = [self._format_episode_label(episode) + badge(episode) for episode in episodes]
         chosen = self.run_fzf(
             formatted,
-            prompt="⬇️ Episodes ❯ ",
+            prompt="Episodes ❯ ",
             title="Batch download episodes",
-            subtitle="Tab: toggle episode · a: select/clear all · Enter: queue · Esc: back",
+            subtitle="Tab: select · a: select all · Enter: download · Esc: back",
             multi=True,
             shortcuts={'a': 'toggle-all'},
         )
@@ -2207,7 +2246,7 @@ class CinemaCLI(SettingsScreens, GuideScreens):
                 name = server_name(stream.server if stream else item)
                 if stream is None:
                     self._failed_servers.append(name)
-                    self.log("⚠️", escape(f"{name} is not working"
+                    self.log(escape(f"{name} is not working"
                                           + (", trying the next server" if attempt + 1 < len(candidates) else "")))
                     continue
                 if stream.health == SLOW and server is not None and len(candidates) > 1:
@@ -2271,14 +2310,14 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             servers = await asyncio.to_thread(checker.probe_all, servers, 16, advance)
             await asyncio.sleep(0)
 
-        states = {LIVE: '[green]🟢 Online [/]', SLOW: '[yellow]🟡 Slow   [/]', OFFLINE: '[red]🔴 Offline[/]'}
+        states = {LIVE: '[green]Online [/]', SLOW: '[yellow]Slow   [/]', OFFLINE: '[red]Offline[/]'}
         online = sum(1 for server in servers if server.get('health') == LIVE)
         return self.run_fzf_objects(
             servers,
             lambda server: f"{states.get(server.get('health'), states[OFFLINE])} "
                            f"{escape(str(server.get('name') or 'Server').lstrip('⚡ '))}",
-            prompt="📡 Server ❯ ",
-            title="📡 Select Streaming Server",
+            prompt="Server ❯ ",
+            title="Select Streaming Server",
             subtitle=escape(f"{online} of {len(servers)} online · {title_context}"),
         )
 
@@ -2336,14 +2375,14 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             pos_fmt = format_seconds(prog.time_pos)
             pct_int = int(prog.progress_pct)
             options = [
-                f"▶️  Resume from {pos_fmt} ({pct_int}%)",
-                "🔄  Start from beginning (00:00)"
+                f"Resume from {pos_fmt} ({pct_int}%)",
+                "Start from beginning (00:00)"
             ]
             choice = self.run_fzf(
                 options,
-                prompt="▶️ Playback ❯ ",
-                title=f"▶️ Saved Progress: {pos_fmt}",
-                header=f"Resume {title} at {pos_fmt}?"
+                prompt="Playback ❯ ",
+                title=f"Saved Progress: {pos_fmt}",
+                subtitle=escape(str(title))
             )
             if choice is None:
                 return PlaybackOutcome.CANCELLED
@@ -2353,13 +2392,13 @@ class CinemaCLI(SettingsScreens, GuideScreens):
         self._last_start = start_time
         playing, self._now_playing = getattr(self, '_now_playing', ''), ''
         self.banner()
-        self.log("🎬", escape(f"Playing {title}" + (f" · {playing}" if playing else "")), f"bold {theme['primary']}")
+        self.log(escape(f"Playing {title}" + (f" · {playing}" if playing else "")), f"bold {theme['primary']}")
         companion, show_url = None, getattr(self, "current_show_url", None)
         if ep_num is not None and show_url:
             from .intro import IntroSkipper
             companion = IntroSkipper(self.intros, show_url, self._preference('skip_intro'))
             if self.intros.empty:
-                self.log("⏭", "In the player: F6 where the intro starts, F7 where it ends. Later episodes skip it.")
+                self.log("In the player: F6 where the intro starts, F7 where it ends. Later episodes skip it.")
                 playing = " · ".join(part for part in (playing, "F6 / F7: mark the intro") if part)
         extra_args = player_args(self.config, local_file)
         if playing:
@@ -2403,18 +2442,18 @@ class CinemaCLI(SettingsScreens, GuideScreens):
             )
             if saved_prog.status == WatchStatus.COMPLETED:
                 self.next_up.remember(saved_prog, self.current_season, self.current_episodes or [])
-                self.log("👁️", f"Marked as Watched ({int(saved_prog.progress_pct)}%)", f"bold {theme['primary']}")
+                self.log(f"Marked as Watched ({int(saved_prog.progress_pct)}%)", f"bold {theme['primary']}")
             else:
                 pos_fmt = format_seconds(saved_prog.time_pos)
-                self.log("💾", f"Saved progress at {pos_fmt} ({int(saved_prog.progress_pct)}%)", theme['secondary'])
+                self.log(f"Saved progress at {pos_fmt} ({int(saved_prog.progress_pct)}%)", theme['secondary'])
 
         if rc == 130:
             raise KeyboardInterrupt()
         if rc in (0, None):
-            self.log("✓", "Playback finished", f"bold {theme['primary']}")
+            self.log("Playback finished", f"bold {theme['primary']}")
             return PlaybackOutcome.FINISHED
         else:
-            self.log("⚠️", f"MPV exited with code {rc}", theme["error"])
+            self.log(f"MPV exited with code {rc}", theme["error"])
             return PlaybackOutcome.FAILED
 
 

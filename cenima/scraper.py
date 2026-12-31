@@ -1330,7 +1330,7 @@ class TopCinemaScraper:
                             display_name = f"{server_label} ({quality_label})" if quality_label else server_label
                             
                             servers.append({
-                                "name": f"⚡ {display_name}",
+                                "name": f"{display_name}",
                                 "server_number": len(servers),
                                 "embed_url": href,
                                 "video_url": None  # Resolved lazily or during health check
@@ -1374,7 +1374,7 @@ class TopCinemaScraper:
                                 if iframe and iframe["src"] not in seen_urls:
                                     seen_urls.add(iframe["src"])
                                     servers.append({
-                                        "name": f"⚡ {srv_name}",
+                                        "name": f"{srv_name}",
                                         "server_number": len(servers),
                                         "embed_url": iframe["src"],
                                         "video_url": None,

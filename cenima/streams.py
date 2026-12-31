@@ -26,7 +26,7 @@ def quality_label(quality):
 
 
 def server_name(server):
-    """'⚡ VideoTube (1080p - 720p)' -> 'VideoTube'."""
+    """'VideoTube (1080p - 720p)' -> 'VideoTube'."""
     return re.sub(r'\s*\(.*\)\s*$', '', str(server.get('name') or 'Server')).lstrip('⚡ ').strip() or 'Server'
 
 

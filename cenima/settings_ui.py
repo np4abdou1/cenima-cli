@@ -52,14 +52,14 @@ class SettingsScreens:
 
     def show_settings(self):
         sections = [
-            ('🎬 Streaming', self._streaming_rows, None),
-            ('🖥  Player', self._player_rows, 'Used the next time a video opens'),
-            ('💬 Subtitles', self._subtitle_rows, 'Only for separate subtitle tracks. Many videos have the Arabic text in the picture, which cannot be changed'),
-            ('⬇  Downloads', self._download_rows, 'Quality and speed apply to downloads you add from now on'),
-            ('🎨 Appearance', self._appearance_rows, None),
-            ('⚙  General', self._general_rows, None),
-            ('🔒 Privacy', self._privacy_rows, None),
-            ('💾 Backup', self._backup_rows, None),
+            ('Streaming', self._streaming_rows, None),
+            ('Player', self._player_rows, 'Used the next time a video opens'),
+            ('Subtitles', self._subtitle_rows, 'Only for separate subtitle tracks. Many videos have the Arabic text in the picture, which cannot be changed'),
+            ('Downloads', self._download_rows, 'Quality and speed apply to downloads you add from now on'),
+            ('Appearance', self._appearance_rows, None),
+            ('General', self._general_rows, None),
+            ('Privacy', self._privacy_rows, None),
+            ('Backup', self._backup_rows, None),
         ]
         index = 0
         while True:

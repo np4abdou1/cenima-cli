@@ -149,9 +149,7 @@ class RichPicker:
         offset = 0
         filter_mode, filter_query = False, ""
         marked = set()
-        # "ctrl-o" style names match fzf; terminals send them as control characters.
-        shortcuts = {(chr(ord(key[5:]) & 31) if key.startswith('ctrl-') and len(key) == 6 else key): action
-                     for key, action in (shortcuts or {}).items()}
+        shortcuts = dict(shortcuts or {})
         last_refresh = time.monotonic()
 
         def filtered():
@@ -230,7 +228,7 @@ class RichPicker:
                 indices = filtered()
                 selected = max(0, min(selected, len(indices) - 1))
                 page_size = max(1, self.console.size.height -
-                                (5 if subtitle or filter_mode else 3) - bool(header) - len(details))
+                                (5 if subtitle or filter_mode or filter_query else 3) - bool(header) - len(details))
                 offset = max(0, min(offset, max(0, len(indices) - page_size)))
                 if selected < offset:
                     offset = selected
@@ -260,7 +258,11 @@ class RichPicker:
                         index = indices[selected]
                         marked.symmetric_difference_update({index})
                     continue
+                if ch in ("\x1b[A", "\x1bOA", "\x1b[B", "\x1bOB"):
+                    filter_mode = False  # Keep the filter, but let letters act as shortcuts again.
                 if not filter_mode:
+                    if ch not in shortcuts and ch.lower() in shortcuts:
+                        ch = ch.lower()
                     if ch in shortcuts:
                         action = shortcuts[ch]
                         if multi and action == "toggle-all":

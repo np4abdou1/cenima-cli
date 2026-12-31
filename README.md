@@ -179,7 +179,7 @@ search is repeated at its new address.
 ## Quality and servers
 
 **Play** starts at once in the quality saved in `/settings`. **Play with another
-quality** lists what the title really offers. In an episode list, `Ctrl+O` opens the
+quality** lists what the title really offers. In an episode list, `o` opens the
 same choices. If a title does not have the saved quality, the nearest lower one is
 used, or the lowest available when there is none, and the player says so.
 
@@ -190,12 +190,12 @@ downloads are not listed.
 
 ## Watched marks and intros
 
-In an episode list, `w` marks the selected episode as watched or not watched. `Ctrl+O`
+In an episode list, `w` marks the selected episode as watched or not watched. `o`
 also marks every episode up to it, or the whole season. A movie has the same action on its page.
 
 To skip an intro, press `F6` in the player where it starts and `F7` where it ends. Later
 episodes of that show skip it, and `F5` goes back if you want to see it. When an intro starts
-at a different time in each episode, choose **Only when I press F5** under `Ctrl+O` → **Skip
+at a different time in each episode, choose **Only when I press F5** under `o` → **Skip
 intro**; `F5` then jumps ahead by the intro's length. Keys you have bound in mpv yourself are kept.
 
 ## Downloads
@@ -224,7 +224,7 @@ data** in `/downloads` clears fragments left by older versions after confirmatio
 The library shows the quality each finished file really has.
 
 The library groups episodes by show and offers the next downloaded episode after
-playback. `Ctrl+O` opens options: show in folder, delete, remove, or download again.
+playback. `o` opens options: show in folder, delete, remove, or download again.
 Files on a disconnected drive stay listed until the drive returns.
 
 Downloads remain paused or recoverable after application exit. The app does not

@@ -43,6 +43,13 @@ def child(mode):
         print('MENU_RESULT=' + str(result), flush=True)
         time.sleep(0.5)
         return
+    if mode in ('letters_typing', 'letters_key'):
+        app = object.__new__(cli.CinemaCLI)
+        app.config = type('Config', (), {'get_theme': lambda self: cli.THEMES['blue']})()
+        result = app.run_fzf(['Office', 'House of cards', 'Dark'], title='SMOKE_MENU', shortcuts={'o': 'options'})
+        print('MENU_RESULT=' + str(getattr(result, 'action', result)), flush=True)
+        time.sleep(0.5)
+        return
     if mode == 'downloads':
         app = object.__new__(cli.CinemaCLI)
         app.config = type('Config', (), {'get_theme': lambda self: cli.THEMES['blue']})()
@@ -165,12 +172,11 @@ def _exercise(python, mode, steps, state):
                         if win32_input:
                             # ConPTY requests Win32 input records. These are
                             # needed when a child enables VT console input.
-                            special = {'\x0f': (79, 24, 15, 8),
-                                       '\x1b[A': (38, 72, 0), '\x1b[B': (40, 80, 0),
+                            special = {'\x1b[A': (38, 72, 0), '\x1b[B': (40, 80, 0),
                                        '\r': (13, 28, 13), '\b': (8, 14, 8), '\x1b': (27, 1, 27)}
                             control = 0
                             if token in special:
-                                vk, scan, char, control = (*special[token], 0)[:4]
+                                vk, scan, char, control = (*special[token], 0)
                             else:
                                 vk = ord(token.upper()) if len(token.upper()) == 1 else 0
                                 scan, char = 0, ord(token)
@@ -199,7 +205,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python', default=sys.executable)
     parser.add_argument('--only', help='Run one scenario')
-    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings', 'guide', 'setup'])
+    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'letters_typing', 'letters_key', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings', 'guide', 'setup'])
     args = parser.parse_args()
     if args.child:
         child(args.child)
@@ -212,9 +218,11 @@ def main():
         'fallback': [('FACT_LINE', '\x1b[B\r'), ('MENU_RESULT=1', '')],
         'fzf_initial': [('Second', '\r'), ('MENU_RESULT=1', '')],
         'fzf_retry': [('Second', 'r'), ('MENU_RESULT=1', '')],
+        'letters_typing': [('Dark', 'house\r'), ('MENU_RESULT=1', '')],
+        'letters_key': [('Dark', 'o'), ('MENU_RESULT=options', '')],
         'multi': [('Second', '\t\x1b[B\t\r'), ('MENU_RESULT=[0, 1]', '')],
         'downloads': [('10.0%', None), ('75.0%', '\x1b'), ('DOWNLOADS_EXITED', '')],
-        'library': [('2/2', '\r'), ('episodes ready', '\x0f'), ('disk', '\x1b'),
+        'library': [('2/2', '\r'), ('episodes ready', 'o'), ('disk', '\x1b'),
                     ('episodes ready', '\x1b'), ('ready to play', '\x1b'), ('LIBRARY_EXITED', '')],
         'flow': [('Search', 'hija\r'), ('Hijack', '\x1b'), ('Search', 'exit\r')],
         'settings': [('Search', '/settings\r'), ('Appearance', '\r'), ('Preferred', '\r'), ('240p', '\x1b[B\x1b[B\r'),

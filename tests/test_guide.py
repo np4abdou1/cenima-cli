@@ -60,8 +60,11 @@ def test_title_facts_are_correct_and_only_use_text_a_terminal_can_draw():
     scraper = TopCinemaScraper(base_url=SITE, auto_discover=False)
     details = {**scraper._parse_metadata(BeautifulSoup(PAGE, 'html.parser'), SITE), 'type': 'movie'}
     lines = [Text.from_markup(line).plain for line in fact_lines(details)]
-    assert lines == ['★ 7.9 · 2026 · 2h 30m · 1080p HDCAM', 'Action, Drama · English · United States',
-                     'With Anya Taylor-Joy']
+    assert lines == ['★ 7.9 · 2026 · 2h 30m · 1080p HDCAM', 'Action, Drama', 'United States, English',
+                     'Anya Taylor-Joy']
+    roomy = [Text.from_markup(line).plain for line in fact_lines(details, True)]
+    assert roomy[1].strip() == '' and roomy[2:] == [
+        'Genre   Action, Drama', 'Origin  United States, English', 'Cast    Anya Taylor-Joy']
     assert all(readable(line) for line in lines)
     assert fact_lines({}) == fact_lines(None) == []
 
@@ -76,7 +79,9 @@ def test_facts_reach_both_kinds_of_list(app):
             patch.object(cli_module.subprocess, 'Popen', return_value=process) as launch:
         app.run_fzf(['Play'], title='Dune', details=['★ 7.9', 'With A'])
     header = next(arg for arg in launch.call_args.args[0] if arg.startswith('--header='))
-    assert header == '--header=Dune\n★ 7.9\nWith A'
+    lines = [Text.from_ansi(line).plain.strip() for line in header[len('--header='):].split('\n')]
+    assert 'Dune' in lines[:2] and lines.index('With A') == lines.index('★ 7.9') + 1
+    assert any('Enter select' in line and 'Esc back' in line for line in lines)
     assert '--height=100%' not in launch.call_args.args[0]
 
     screen = Console(file=io.StringIO(), force_terminal=True, width=40, height=12, legacy_windows=False)
@@ -84,6 +89,31 @@ def test_facts_reach_both_kinds_of_list(app):
         assert RichPicker(screen, cli_module.THEMES['blue']).pick(
             [str(n) for n in range(50)], str, title='Dune', details=['FACT']) == 0
     assert 'FACT' in screen.file.getvalue()
+
+
+def test_key_hints_wrap_instead_of_being_cut(app, monkeypatch):
+    app.config = Mock()
+    app.config.get_theme.return_value = cli_module.THEMES['blue']
+    for width in (40, 80, 120):
+        monkeypatch.setattr(cli_module, 'CONSOLE', Console(file=io.StringIO(), width=width, height=35))
+        lines = [Text.from_markup(line).plain for line in app._above_list(
+            '7 episodes', 'Enter: play · o: options · w: watched · d: download · m: select several · Esc: back',
+            None, ['FACT'], True)]
+        assert all(len(line) <= width - 8 for line in lines)
+        shown = ' '.join(' '.join(lines).split())
+        for part in ('7 episodes', 'FACT', 'Enter play', 'o options', 'm select several', '/ filter', 'Esc back'):
+            assert part in shown
+        assert lines[lines.index('FACT') - 1] == lines[lines.index('FACT') + 1] == ' '
+
+
+def test_the_interface_has_no_emojis():
+    import re
+    from pathlib import Path
+    emoji = re.compile('[\U0001F000-\U0001FAFF\u23E9-\u23FA\u231A\u231B\u26A0-\u26FF\u2B00-\u2BFF\uFE0F]')
+    for path in Path(cli_module.__file__).parent.glob('*.py'):
+        for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            if '[★⭐]' not in line and 'lstrip(' not in line:  # Reads or removes them; never shown.
+                assert not emoji.search(line), f'{path.name}:{number}'
 
 
 def test_the_full_screen_page_is_kept_after_another_program(app, monkeypatch):

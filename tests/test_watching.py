@@ -73,7 +73,7 @@ def test_marking_and_unmarking_an_episode(app):
     season = season_of(app)
     finish(app, '1', position=300)
     app.mark_episodes(app.current_episodes[:1], season, True)
-    assert '[Watched]' in app._format_episode_label(app.current_episodes[0])
+    assert 'Watched' in app._format_episode_label(app.current_episodes[0])
     assert app.history.get_recent_history()[0].time_pos == 300
     assert app._home_entries()[0][1]['episode_number'] == '2'
     app.mark_episodes(app.current_episodes[:1], season, False)

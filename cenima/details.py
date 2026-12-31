@@ -84,25 +84,22 @@ def length_text(value):
     return ' '.join(part for part in (f'{hours}h' if hours else '', f'{minutes}m' if minutes else '') if part)
 
 
-def fact_lines(details):
-    """Up to three short lines of Rich markup about one title."""
+def fact_lines(details, roomy=False):
+    """Facts about one title as Rich markup: a labelled block, or three short lines."""
     details = details or {}
     rating, seasons = details.get('imdb_rating'), len(details.get('seasons') or [])
-    quality = details.get('quality')
-    episodic = details.get('type') in ('series', 'anime')
-    first = [
-        f'[#daa520]★ {rating}[/]' if rating else '',
-        str(details.get('year') or ''),
-        length_text(details.get('duration')) + (' per episode' if episodic and length_text(details.get('duration')) else ''),
-        f'{seasons} seasons' if seasons > 1 else '',
-        escape(str(quality)) if readable(quality) else '',
-    ]
-    second = [
-        ', '.join(translate(details.get('genres'), GENRES)[:4]),
-        ', '.join(translate(details.get('language'), LANGUAGES)[:2]),
-        ', '.join(translate(details.get('country'), COUNTRIES)[:2]),
-    ]
+    quality, length = details.get('quality'), length_text(details.get('duration'))
+    if length and details.get('type') in ('series', 'anime'):
+        length += ' per episode'
+    numbers = [part for part in (
+        f'[#daa520]★ {rating}[/]' if rating else '', str(details.get('year') or ''), length,
+        f'{seasons} seasons' if seasons > 1 else '', escape(str(quality)) if readable(quality) else '') if part]
     cast = [name for name in details.get('cast') or [] if readable(name)] if isinstance(details.get('cast'), list) else []
-    lines = [' · '.join(part for part in first if part), escape(' · '.join(part for part in second if part)),
-             escape('With ' + ', '.join(cast[:4])) if cast else '']
-    return [line for line in lines if line]
+    rows = [(label, escape(', '.join(names))) for label, names in (
+        ('Genre', translate(details.get('genres'), GENRES)[:4]),
+        ('Origin', translate(details.get('country'), COUNTRIES)[:2] + translate(details.get('language'), LANGUAGES)[:2]),
+        ('Cast', cast[:4])) if names]
+    if not roomy:
+        return [line for line in [' · '.join(numbers)] + [value for _, value in rows] if line]
+    block = [f'[dim]{label.ljust(8)}[/]{value}' for label, value in rows]
+    return (['    '.join(numbers)] if numbers else []) + ([' '] if numbers and block else []) + block

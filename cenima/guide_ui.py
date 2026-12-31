@@ -35,9 +35,9 @@ KEYS = (
     ('↑ ↓', 'Move through a list. On the search line, ↑ recalls earlier searches'),
     ('Enter', 'Select'),
     ('Esc', 'Go back'),
-    ('Type', 'Filter a list (press / first when fzf is not installed)'),
+    ('Type', 'Filter a list (press / first where letters are shortcuts)'),
     ('PgUp PgDn', 'Move one page'),
-    ('Ctrl+O', 'More actions for the selected episode or library item'),
+    ('o', 'More actions for the selected episode or library item'),
     ('d', 'Download the selected episode'),
     ('w', 'Mark the selected episode as watched, or not watched'),
     ('m', 'Choose several episodes to download; Tab marks one, a marks all'),
@@ -46,17 +46,17 @@ KEYS = (
 )
 COLLECTIONS = '/movies-collections/'
 CATEGORIES = (
-    ('⭐ Top rated movies', '/top-rating-imdb/'),
-    ('⭐ Top rated series', '/top-rating-imdb-series/'),
-    ('🎬 Movies', '/category/افلام-اجنبي-8/'),
-    ('🎞 Movie collections', COLLECTIONS),
-    ('📺 Series', '/category/مسلسلات-اجنبي/'),
-    ('🔴 Netflix movies', '/netflix-movies/'),
-    ('🔴 Netflix series', '/netflix-series/?cat=7'),
-    ('🌏 Asian movies', '/category/افلام-اسيوي/'),
-    ('🌏 Asian series', '/category/مسلسلات-اسيوية/'),
-    ('🎌 Anime movies', '/category/افلام-انمي-2/'),
-    ('🎌 Anime series', '/category/anime-series/'),
+    ('Top rated movies', '/top-rating-imdb/'),
+    ('Top rated series', '/top-rating-imdb-series/'),
+    ('Movies', '/category/افلام-اجنبي-8/'),
+    ('Movie collections', COLLECTIONS),
+    ('Series', '/category/مسلسلات-اجنبي/'),
+    ('Netflix movies', '/netflix-movies/'),
+    ('Netflix series', '/netflix-series/?cat=7'),
+    ('Asian movies', '/category/افلام-اسيوي/'),
+    ('Asian series', '/category/مسلسلات-اسيوية/'),
+    ('Anime movies', '/category/افلام-انمي-2/'),
+    ('Anime series', '/category/anime-series/'),
 )
 QUALITY_CHOICES = (
     ('best', 'Best available', 'Uses the most data'),
@@ -91,7 +91,7 @@ class GuideScreens:
         index = 0
         while True:
             index = self.run_fzf(self._described(rows, 14), title='Help', initial_index=index,
-                                 subtitle='To search, type a title on the home screen · Enter runs a command · Esc: back')
+                                 subtitle='To search, type a title on the home screen · Enter: run a command · Esc: back')
             if index is None:
                 return
             if index < len(commands):
@@ -119,7 +119,7 @@ class GuideScreens:
         def fetch(address):
             site = cli.scraper
             return (site.get_collections if path == COLLECTIONS else site.get_category)(address)
-        page = await self._load_with_retry(f'Loading {name[2:].strip()}', fetch, path,
+        page = await self._load_with_retry(f'Loading {name}', fetch, path,
                                            empty_message='This list is empty right now.')
         if not page:
             return None
@@ -136,7 +136,7 @@ class GuideScreens:
         return await self._browse_titles(page['results'], bool(page['next']), name, load, back)
 
     async def show_collections(self):
-        await self._show_category('🎞 Movie collections', COLLECTIONS, 'Esc: back to search')
+        await self._show_category('Movie collections', COLLECTIONS, 'Esc: back to search')
 
     async def _open_collection(self, collection):
         from . import cli
@@ -148,7 +148,7 @@ class GuideScreens:
         def label(movie):
             watched = self._is_watched({'show_title': movie['title'], 'show_url': movie['url']})
             return self._result_label(movie) + (' [green]✓ Watched[/]' if watched else '')
-        return await self._browse_titles(movies, False, f"🎞 {collection['title']}", None,
+        return await self._browse_titles(movies, False, f"{collection['title']}", None,
                                          'Esc: back to collections', label)
 
     # --- Watched marks and intros ---
