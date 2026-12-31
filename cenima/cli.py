@@ -368,6 +368,9 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
         elif cmd == "/setup":
             self.show_setup()
             return True
+        elif cmd == '/update':
+            self.show_update()
+            return True
         elif cmd == "/help":
             await self.show_help()
             return True
@@ -385,6 +388,13 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
             from .next_up import NextUp
             self._next_up = NextUp(CONFIG_DIR / 'next_up.json', TopCinemaScraper)
         return self._next_up
+
+    @property
+    def updates(self):
+        if not hasattr(self, '_updates'):
+            from .updates import UpdateChecker
+            self._updates = UpdateChecker(CONFIG_DIR / 'update.json')
+        return self._updates
 
     def leave(self):
         """Close the app, unless the user prefers to keep downloading."""

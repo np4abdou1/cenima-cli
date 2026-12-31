@@ -117,6 +117,7 @@ PREFERENCES = {
     'animations': Preference(True, _flag),
     'user_name': Preference('', _name),
     'notifications': Preference(False, _flag),
+    'check_updates': Preference(True, _flag),
     # Privacy
     'remember_history': Preference(True, _flag),
     'remember_searches': Preference(True, _flag),

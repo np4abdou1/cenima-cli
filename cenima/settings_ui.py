@@ -198,6 +198,7 @@ class SettingsScreens:
         from . import cli
         return [
             self._toggle('Notify when downloads finish', 'notifications'),
+            self._toggle('Tell me about new versions', 'check_updates'),
             ('Site address', cli.scraper.base_url or 'Automatic', self._change_site_address),
             ('Check for problems', '', self.show_doctor),
         ]

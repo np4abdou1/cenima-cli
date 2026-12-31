@@ -286,7 +286,9 @@ class ListScreens:
                 logger.warning("%s failed: %s", label, exc)
                 error = explain(exc)
             what, advice = error or (empty_message or "Nothing is listed here right now.", "")
-            if self.run_fzf(["Retry", "Back"], title=escape(what), details=self._wrapped(advice)) != 0:
+            latest = self._new_version()
+            hint = [f'Version {latest} is available and may fix this: /update'] if latest else []
+            if self.run_fzf(["Retry", "Back"], title=escape(what), details=self._wrapped(advice) + hint) != 0:
                 return None
 
 

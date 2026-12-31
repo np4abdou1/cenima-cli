@@ -111,6 +111,7 @@ def child(mode):
         stack.enter_context(patch.object(cli, 'CONFIG_FILE', directory / 'config.json'))
         stack.enter_context(patch.object(cli, 'HistoryManager', lambda: HistoryManager(directory / 'history.json')))
         stack.enter_context(patch.object(cli, 'get_github_stars', return_value=0))
+        stack.enter_context(patch('cenima.updates.UpdateChecker.check', return_value=False))
         stack.enter_context(patch.object(cli, 'scraper', FixtureCatalogue()))
         if mode != 'setup':
             (directory / 'config.json').write_text('{}', encoding='utf-8')

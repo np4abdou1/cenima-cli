@@ -147,9 +147,12 @@ class HomeScreens:
                 cli.CONSOLE.print('')
             cli.CONSOLE.print(f"[{theme['primary']}]Search [dim]• movies • series • anime • /menu shows everything[/dim][/{theme['primary']}]",
                           no_wrap=True, overflow='ellipsis')
-            notice = self._download_notice()
-            if notice:
-                cli.CONSOLE.print(f"[dim]{notice}[/dim]", no_wrap=True, overflow='ellipsis')
+            if self._preference('check_updates'):
+                self.updates.check_in_background()
+            latest = self._new_version()
+            for notice in (self._download_notice(), latest and f'Version {latest} is available · /update shows how to get it'):
+                if notice:
+                    cli.CONSOLE.print(f"[dim]{notice}[/dim]", no_wrap=True, overflow='ellipsis')
             custom_prompt = cli.CustomPrompt(cli.CONSOLE, theme, blink=self._motion())
 
             self._load_search_history()

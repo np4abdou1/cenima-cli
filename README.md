@@ -128,6 +128,13 @@ and download folder. A program is only installed after you agree to the command 
 (`winget` on Windows, `brew` on macOS, `pip` for yt-dlp). On Linux the command to run is
 shown instead. `/setup` opens it again.
 
+### Updating
+
+The home screen tells you when a new version is available, and `/update` shows the command
+for your system. It is the same as in **Quick install** and keeps your settings, history and
+library. The check asks GitHub for the latest release at most twice a day and can be turned
+off under **General** in `/settings`.
+
 ## Run
 
 ```text
@@ -181,6 +188,7 @@ Type a title on the home screen, select a result, then choose a season or episod
 | `/import-settings` | `/i` | Import settings |
 | `/setup` | | Setup assistant |
 | `/doctor` | `/do` | Check for problems and fix missing programs |
+| `/update` | | See if a newer version is available |
 | `/version` | `/v` | Version and license |
 | `/help` | `/?` | Commands and keys |
 
@@ -276,6 +284,7 @@ Everything is stored in `~/.config/cenima-cli`:
 | `searches.json` | Recent searches |
 | `watch_later.json` | Saved titles |
 | `next_up.json` | Next episodes for the home screen |
+| `update.json` | The latest version seen |
 | `intros.json` | Marked intros |
 | `media.sqlite3` | Download queue and library |
 | `logs/cenima.log` | Diagnostic log |

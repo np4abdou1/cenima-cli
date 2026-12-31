@@ -195,7 +195,7 @@ def test_menu_runs_the_chosen_action_and_every_command_exists(app):
     for name in ('show_history_menu', 'show_watch_later', 'show_latest', 'show_download_queue', 'show_browse',
                  'show_menu', 'show_help', 'show_collections'):
         setattr(app, name, AsyncMock())
-    for name in ('show_settings', 'theme_selector', 'show_doctor', 'show_setup', 'export_settings', 'import_settings'):
+    for name in ('show_settings', 'theme_selector', 'show_doctor', 'show_setup', 'show_update', 'export_settings', 'import_settings'):
         setattr(app, name, Mock())
     app.run_fzf = Mock(return_value=None)
     with patch('cenima.storage.open_media_folder'):

@@ -22,6 +22,7 @@ MENU = (
     ('/theme', 'Colors', 'Change the color theme'),
     ('/doctor', 'Check for problems', 'See if everything needed is installed'),
     ('/setup', 'Setup assistant', 'Install missing programs, choose quality and folder'),
+    ('/update', 'Update', 'See if a newer version is available'),
     ('/help', 'Help', 'Every command and key'),
     ('exit', 'Exit', 'Downloads continue next time'),
 )
@@ -320,6 +321,27 @@ class GuideScreens:
                 self.install_tool(tool)
             else:
                 self.run_fzf(['Back'], title=escape(result['name']), details=self._wrapped(result['fix']))
+
+    def _new_version(self):
+        return self.updates.available if self._preference('check_updates') else ''
+
+    def show_update(self):
+        """Asks GitHub now, also when the automatic check is turned off."""
+        from .updates import RELEASE_PAGE, update_command
+        with self._working('Looking for a new version'):
+            answered = self.updates.check()
+        latest = self.updates.available
+        if not latest:
+            self.run_fzf(['Back'], title='You have the latest version' if answered else 'GitHub did not answer',
+                         subtitle=f'Installed: {__version__}' + ('' if answered else ' · try again later'))
+            return
+        while self.run_fzf(
+                ['Back', 'See what changed in the browser'], title=f'Version {latest} is available',
+                subtitle=f'Installed: {__version__}',
+                details=['Close cenima-cli, then run this in the terminal:', ' ',
+                         f'[bold]{escape(update_command())}[/]', ' ',
+                         'Your settings, history, library and downloads are kept.']) == 1:
+            self.open_in_browser(RELEASE_PAGE)
 
     def show_tools(self, done='Continue'):
         """Every program with its state; returns when the user moves on."""
