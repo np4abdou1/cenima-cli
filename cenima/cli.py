@@ -2466,6 +2466,8 @@ def main(argv=None):
     parser.add_argument("--export-settings", metavar="PATH", help="Export redacted settings as JSON")
     parser.add_argument("--import-settings", metavar="PATH", help="Import and validate settings JSON")
     args = parser.parse_args(argv)
+    from .setup_tools import refresh_path
+    refresh_path()
     if args.doctor:
         from .doctor import run_doctor
         run_doctor(CONSOLE, Config())

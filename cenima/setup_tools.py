@@ -66,6 +66,10 @@ def refresh_path():
                 folders += os.path.expandvars(winreg.QueryValueEx(handle, 'Path')[0]).split(';')
         except OSError:
             continue
+    # The mpv installer never adds its own folder to PATH.
+    folders += [str(Path(base) / 'MPV Player') for base in (
+        os.environ.get('ProgramFiles'), os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs'))
+        if base and (Path(base) / 'MPV Player' / 'mpv.exe').is_file()]
     current = os.environ.get('PATH', '').split(';')
     known = {folder.casefold().rstrip('\\') for folder in current}
     for folder in folders:

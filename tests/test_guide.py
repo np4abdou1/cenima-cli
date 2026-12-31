@@ -1,6 +1,7 @@
 """Title facts, plain errors, /menu, /browse, next episodes, setup and the fixed full-screen page."""
 import asyncio
 import io
+import os
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -20,6 +21,7 @@ from cenima.next_up import NextUp, find_next
 from cenima.picker import RichPicker
 from cenima.provider import ProviderFallback
 from cenima.scraper import TopCinemaScraper
+from cenima.setup_tools import refresh_path
 
 SITE = 'https://topcineema.cc'
 PAGE = '''<div class="menu">2.0 IMDb 648</div><h1 class="post-title">فيلم Dune 2026 مترجم</h1>
@@ -114,6 +116,17 @@ def test_the_interface_has_no_emojis():
         for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
             if '[★⭐]' not in line and 'lstrip(' not in line:  # Reads or removes them; never shown.
                 assert not emoji.search(line), f'{path.name}:{number}'
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows folders')
+def test_mpv_is_found_where_its_windows_installer_puts_it(tmp_path, monkeypatch):
+    folder = tmp_path / 'MPV Player'
+    folder.mkdir()
+    (folder / 'mpv.exe').write_bytes(b'')
+    monkeypatch.setenv('ProgramFiles', str(tmp_path))
+    monkeypatch.setenv('PATH', '')
+    refresh_path()
+    assert str(folder) in os.environ['PATH'].split(';')
 
 
 def test_the_full_screen_page_is_kept_after_another_program(app, monkeypatch):
