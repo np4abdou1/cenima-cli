@@ -183,7 +183,7 @@ Type a title on the home screen, select a result, then choose a season or episod
 | `↑` `↓` | Lists | Move; on the search line, `↑` recalls earlier searches |
 | `/` | Lists with letter keys | Filter the list; in other `fzf` lists, just type |
 | `o` | Episodes, library | More actions |
-| `w` | Episodes | Mark as watched or not watched |
+| `w` | Episodes, seasons | Mark as watched or not watched |
 | `d` | Episodes | Download |
 | `m` | Episodes | Select several to download: `Tab` selects one, `a` selects all |
 | `r` `c` `x` | Live downloads | Retry, cancel, remove |
@@ -213,8 +213,9 @@ downloads are not listed.
 ## Watched marks and intros
 
 In an episode list, `w` marks the selected episode as watched or not watched. `o` can
-also mark every episode up to it, or the whole season. A movie has the same action on
-its page.
+also mark every episode up to it, or the whole season. In a season list, `w` marks the
+selected season, and one row marks the whole series. A movie has the same action on its
+page.
 
 To skip an intro, press `F6` in the player where it starts and `F7` where it ends. Later
 episodes of that show skip it, and `F5` goes back if you want to see it. When an intro

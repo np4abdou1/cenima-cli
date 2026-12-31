@@ -86,23 +86,37 @@ class TitleScreens:
             if len(seasons) == 1:
                 selected = seasons[0]
             else:
-                def fmt_season(s):
-                    return s.get("display_label") or f"Season {s.get('season_number', '?')}"
+                watched = self._watched_numbers(seasons)
 
+                def fmt_season(s):
+                    return (s.get("display_label") or f"Season {s.get('season_number', '?')}") + self._season_mark(s, watched)
+
+                mark_all = {'display_label': 'Mark the whole series as watched, or not watched'}
                 page = {'display_label': 'Open page in browser'}
                 selected = self.run_fzf_objects(
-                    seasons + [page],
+                    seasons + [mark_all, page],
                     fmt_season,
                     details=self._title_facts(),
                     prompt="Season ❯ ",
                     title=escape(self.current_show_title),
                     subtitle="Select a season",
+                    header="Enter: open · w: watched · Esc: back",
                     initial_index=season_index,
+                    shortcuts={'w': 'watched'},
                 )
                 if selected is None:
                     return NavigationOutcome.BACK
+                wants_mark = isinstance(selected, PickerAction)
+                if wants_mark:
+                    selected = selected.item
+                if selected is mark_all or (wants_mark and selected in seasons):
+                    season_index = len(seasons) if selected is mark_all else seasons.index(selected)
+                    await self.toggle_seasons(seasons if selected is mark_all else [selected])
+                    continue
+                if selected is None or (wants_mark and selected is page):
+                    continue
                 if selected is page:
-                    season_index = len(seasons)
+                    season_index = len(seasons) + 1
                     self.open_in_browser(getattr(self, 'current_show_url', None))
                     continue
                 season_index = seasons.index(selected)
@@ -129,6 +143,7 @@ class TitleScreens:
             previous_url = self.current_episodes[self.current_episode_index].get("url")
         self.current_season = selected_season
         self.current_episodes = episodes
+        self._remember_size(selected_season, episodes)
         self.current_episode_index = next(
             (i for i, episode in enumerate(episodes) if episode.get("url") == previous_url), 0
         )

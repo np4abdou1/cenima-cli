@@ -4,6 +4,7 @@ import subprocess
 from rich.markup import escape
 
 from .config import __author__, __license__, __version__
+from .models import canonical_content_url
 from .setup_tools import TOOLS, install_command, installed, manual_steps, refresh_path
 
 MENU = (
@@ -39,7 +40,7 @@ KEYS = (
     ('PgUp PgDn', 'Move one page'),
     ('o', 'More actions for the selected episode or library item'),
     ('d', 'Download the selected episode'),
-    ('w', 'Mark the selected episode as watched, or not watched'),
+    ('w', 'Mark the selected episode or season as watched, or not watched'),
     ('m', 'Choose several episodes to download; Tab marks one, a marks all'),
     ('F6 F7', 'In the player: mark where an intro starts and ends. Later episodes skip it'),
     ('F5', 'In the player: skip the intro now, or go back after a skip'),
@@ -170,7 +171,11 @@ class GuideScreens:
             'episode_url': episode.get('url')}
 
     def mark_episodes(self, episodes, season, watched):
-        entries = [self._episode_entry(episode, season) for episode in episodes]
+        self._save_marks([self._episode_entry(episode, season) for episode in episodes], watched,
+                         season, self.current_episodes)
+
+    def _save_marks(self, entries, watched, season, season_episodes):
+        """``season`` holds the last entry; its episodes tell which one comes next."""
         try:
             self.history.set_watched(entries, watched)
             recent = self.history.get_recent_history(limit=5000)
@@ -178,9 +183,60 @@ class GuideScreens:
             self.run_fzf(['Back'], title='The watched mark could not be saved', subtitle=escape(str(exc)))
             return
         if watched and recent:
-            self.next_up.remember(recent[0], season, self.current_episodes)
+            self.next_up.remember(recent[0], season, season_episodes)
         else:
             self.next_up.keep_only(recent)
+
+    @staticmethod
+    def _season_key(season):
+        return season.get('season_number'), (season.get('season_part') or '').casefold()
+
+    def _watched_numbers(self, seasons):
+        """Watched episode numbers of the open show, for each of these seasons."""
+        show = canonical_content_url(getattr(self, 'current_show_url', None) or '')
+        found = {self._season_key(season): set() for season in seasons}
+        for item in self.history.get_recent_history(limit=100000) if show else ():
+            key = (item.season_number, (item.season_part or '').casefold())
+            if key in found and (item.status == 'completed' or item.progress_pct >= 85) \
+                    and canonical_content_url(item.show_url or '') == show:
+                found[key].add(item.episode_number)
+        return found
+
+    def _remember_size(self, season, episodes):
+        self._season_sizes = {**getattr(self, '_season_sizes', {}), season.get('url'): len(episodes)}
+
+    def _season_mark(self, season, watched):
+        """The site lists episodes only inside a season, so the total is known once it was opened."""
+        count = len(watched.get(self._season_key(season), ()))
+        size = getattr(self, '_season_sizes', {}).get(season.get('url')) if season.get('url') else None
+        if not count:
+            return ''
+        if size and count >= size:
+            return '   [green]✓ Watched[/]'
+        return f'   [yellow]{count}{f" of {size}" if size else ""} watched[/]'
+
+    async def toggle_seasons(self, seasons):
+        """Mark every episode of these seasons as watched, or as not watched when all of them already are."""
+        from . import cli
+        loaded = []
+        for season in seasons:
+            name = season.get('display_label') or f"Season {season.get('season_number', '?')}"
+            episodes = await self._load_with_retry(
+                f'Loading {name}', cli.scraper.fetch_season_episodes, season,
+                empty_message=f'No episodes available for {name}.')
+            if not episodes:
+                return  # Nothing is marked unless everything could be loaded.
+            episodes = sorted(episodes, key=self._episode_sort_key)
+            self._remember_size(season, episodes)
+            loaded.append((season, episodes))
+        entries = [self._episode_entry(episode, season) for season, episodes in loaded for episode in episodes]
+        watched = self._watched_numbers(seasons)
+        everything = all(entry['episode_number'] in watched[self._season_key(entry)] for entry in entries)
+        if everything and self.run_fzf(
+                ['Keep as watched', 'Mark as not watched'], title=f'{len(entries)} episodes are marked as watched',
+                subtitle='Not watched also forgets the saved positions') != 1:
+            return
+        self._save_marks(entries, not everything, *loaded[-1])
 
     def _choose_marks(self, episode, season):
         """Mark one episode, everything up to it, or the whole season."""
