@@ -6,8 +6,7 @@ from unittest.mock import patch
 from rich.console import Console
 
 from cenima.doctor import collect_doctor, run_doctor
-from cenima.transfer_safety import (DISK_RESERVE, LocalTransferError, check_space,
-                                     TransferWatchdog)
+from cenima.transfer_safety import (DISK_RESERVE, LocalTransferError, check_space)
 
 
 class DoctorTests(unittest.TestCase):
@@ -35,12 +34,3 @@ class DoctorTests(unittest.TestCase):
                        return_value=type('Usage', (), {'free': DISK_RESERVE - 1})()):
                 with self.assertRaisesRegex(LocalTransferError, 'disk space'):
                     check_space(Path(directory))
-
-    def test_watchdog_distinguishes_stall_from_remux(self):
-        watchdog = TransferWatchdog(stall_timeout=10, remux_timeout=20, now=100)
-        watchdog.bytes_progress(100, now=105)
-        self.assertRaisesRegex(Exception, 'Network transfer stalled',
-                               watchdog.check, now=116)
-        watchdog.processing(now=200)
-        self.assertRaisesRegex(Exception, 'not a network stall',
-                               watchdog.check, now=221)

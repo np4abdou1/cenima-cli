@@ -12,13 +12,14 @@ class DownloadWorker:
         self.notifications_enabled = notifications_enabled
         self.notify = notify
         self.max_concurrent = max(1, min(3, int(max_concurrent)))
-        self._batch_processed = False
-        self._batch_notified = False
+        self._batch = {'completed': 0, 'failed': 0}
         self.thread = None
         self.loop = None
         self.active = {}
         self.stopping = threading.Event()
+        self.settled = threading.Event()
         self.cancelled = set()
+        self._cancel_sent = set()
         self.error = ''
         self._lock = threading.Lock()
 
@@ -26,12 +27,21 @@ class DownloadWorker:
         with self._lock:
             if retry_failed:
                 self.store.retry()
-            if self.thread and self.thread.is_alive():
+            if self.is_running():
                 return
             self.stopping.clear()
+            self.settled.clear()
             self.error = ''
             self.thread = threading.Thread(target=self._main, daemon=True, name='cenima-downloads')
             self.thread.start()
+
+    def is_running(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def startup_error(self, timeout=2):
+        """Wait briefly until the queue is owned, or say why this session cannot run it."""
+        self.settled.wait(timeout)
+        return self.error
 
     def retry(self, identity=None):
         """Atomically requeue failed work and ensure a worker is available."""
@@ -50,69 +60,94 @@ class DownloadWorker:
             asyncio.run(self._run())
         except Exception as exc:
             self.error = redact_reason(str(exc))
+        finally:
+            self.loop = None
+            self.settled.set()
 
     async def _run(self):
         self.loop = asyncio.get_running_loop()
         with self.store.worker_lock():
             self.store.recover()
+            self.settled.set()
             try:
                 while not self.stopping.is_set():
                     limit = max(1, min(3, int(self.max_concurrent)))
                     while len(self.active) < limit and not self.stopping.is_set():
-                        job = next((j for j in self.store.jobs() if j['status'] == 'pending'), None)
+                        job = self.store.next_pending()
                         if job is None or not self.store.claim(job['id']):
                             break
                         self.active[job['id']] = asyncio.create_task(self._process(job))
+                        # A cancel request can arrive between the claim and the task.
+                        if job['id'] in self.cancelled:
+                            self._cancel_once(job['id'])
 
                     if self.active:
-                        done, _ = await asyncio.wait(
-                            tuple(self.active.values()), timeout=0.2,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for task in done:
-                            identity = next((key for key, value in self.active.items() if value is task), None)
-                            if identity is not None:
-                                self.active.pop(identity, None)
+                        await asyncio.wait(tuple(self.active.values()), timeout=0.2,
+                                           return_when=asyncio.FIRST_COMPLETED)
+                        for identity, task in tuple(self.active.items()):
+                            if task.done():
+                                self._settle(identity)
                         continue
 
-                    if self._batch_processed and not self._batch_notified:
-                        jobs = self.store.jobs()
-                        completed = sum(j['status'] == 'completed' for j in jobs)
-                        failed = sum(j['status'] == 'failed' for j in jobs)
-                        if self.notifications_enabled and self.notify:
-                            if completed or failed:
-                                self.notify('Cinema CLI downloads', f'{completed} completed · {failed} failed')
-                        self._batch_notified = True
-                        self._batch_processed = False
+                    self._announce_batch()
                     # Remain available for jobs added while browsing; no network work.
                     await asyncio.sleep(0.2)
             finally:
                 tasks = tuple(self.active.values())
-                for task in tasks:
-                    task.cancel()
+                for identity in tuple(self.active):
+                    self._cancel_once(identity)
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
-                self.active.clear()
-        self.loop = None
+                for identity in tuple(self.active):
+                    self._settle(identity)
+
+    def _cancel_once(self, identity):
+        """A second cancel would interrupt the cleanup that stops the downloader process."""
+        task = self.active.get(identity)
+        if task is not None and identity not in self._cancel_sent:
+            self._cancel_sent.add(identity)
+            task.cancel()
+
+    def _settle(self, identity):
+        """A task cancelled before its first step cannot record its own outcome."""
+        self.active.pop(identity, None)
+        self.cancelled.discard(identity)
+        self._cancel_sent.discard(identity)
+        if self.stopping.is_set():
+            self.store.settle(identity, 'pending', 'Paused on exit')
+        else:
+            self.store.settle(identity, 'cancelled', 'Cancelled; partial files retained')
+
+    def _announce_batch(self):
+        """Report only what finished since the queue was last idle."""
+        batch, self._batch = self._batch, {'completed': 0, 'failed': 0}
+        if any(batch.values()) and self.notifications_enabled and self.notify:
+            try:
+                self.notify('Cinema CLI downloads', f"{batch['completed']} completed · {batch['failed']} failed")
+            except OSError:
+                pass
 
     async def _process(self, job):
         last = [0.0]
 
         def update(message):
-            if time.monotonic() - last[0] >= 0.5:
+            # Rapid percentage updates are limited; every stage change is shown.
+            stage = message.startswith('100%') or '%' not in message
+            if stage or time.monotonic() - last[0] >= 0.5:
                 self.store.progress(job['id'], message)
-                last[0] = time.monotonic()
+                last[0] = 0.0 if stage else time.monotonic()
 
         try:
             # A scraper per active job avoids sharing mutable HTTP sessions
             # between concurrent transfers.
+            update('Finding servers')
             scraper = await asyncio.to_thread(self.scraper_factory)
             result = await download_catalog_item(
                 scraper,
                 {'url': job['catalog_url'], 'manager': job.get('manager') or 'builtin',
                  'quality': job.get('quality') or 'best',
                  'speed': job.get('speed') or 'unlimited',
-                 'recover_existing': job.get('progress') == 'Queued for retry'},
+                 'recover_existing': bool(job.get('recover'))},
                 job['directory'], job['download_title'], update,
             )
             if result.path is None:
@@ -121,32 +156,50 @@ class DownloadWorker:
             else:
                 self.store.complete(job, result.path)
                 self.store.progress(job['id'], '100% · Already present' if result.skipped else '100% · Complete')
+                self._batch['completed'] += 1
         except asyncio.CancelledError:
-            self.store.status(job['id'], 'pending' if self.stopping.is_set() else 'cancelled')
-            self.store.progress(job['id'], 'Paused on exit' if self.stopping.is_set() else 'Cancelled; partial files retained')
+            stopping = self.stopping.is_set()
+            self.store.settle(job['id'], 'pending' if stopping else 'cancelled',
+                              'Paused on exit' if stopping else 'Cancelled; partial files retained')
             raise
         except Exception as exc:
             self.store.status(job['id'], 'failed', redact_reason(str(exc)))
-            self.store.progress(job['id'], 'Failed · press Enter to view details or r to retry')
-        finally:
-            self._batch_processed = True
-            self._batch_notified = False
-            self.cancelled.discard(job['id'])
+            self.store.progress(job['id'], 'Failed · press Enter for details or r to retry')
+            self._batch['failed'] += 1
 
     def cancel(self, identity):
-        task = self.active.get(identity)
-        if task is not None:
-            self.cancelled.add(identity)
-            if self.loop:
-                self.loop.call_soon_threadsafe(task.cancel)
-        else:
-            self.store.cancel_pending(identity)
+        """Cancel active, queued or interrupted work; False if another session runs it."""
+        self.cancelled.add(identity)
+        loop = self.loop
+        if identity in self.active and loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._cancel_once, identity)
+                return True
+            except RuntimeError:
+                pass  # The queue finished between the two checks.
+        if not self.is_running():
+            self.release_interrupted()
+        if self.store.cancel_pending(identity):
+            self.cancelled.discard(identity)
+            return True
+        # Claimed a moment ago: the queue loop sees the request before it transfers.
+        if self.is_running():
+            return True
+        self.cancelled.discard(identity)
+        return False
+
+    def release_interrupted(self):
+        """Requeue jobs still marked active by a session that no longer exists."""
+        if self.is_running():
+            return
+        try:
+            with self.store.worker_lock():
+                self.store.recover()
+        except RuntimeError:
+            pass
 
     def shutdown(self):
+        # The queue loop notices within 0.2 seconds and stops its own transfers.
         self.stopping.set()
-        if self.loop and self.active:
-            self.loop.call_soon_threadsafe(
-                lambda: [task.cancel() for task in tuple(self.active.values())]
-            )
         if self.thread:
-            self.thread.join(timeout=10)
+            self.thread.join(timeout=15)

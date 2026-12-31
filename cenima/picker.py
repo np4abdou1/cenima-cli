@@ -148,7 +148,9 @@ class RichPicker:
         offset = 0
         filter_mode, filter_query = False, ""
         marked = set()
-        shortcuts = shortcuts or {}
+        # "ctrl-o" style names match fzf; terminals send them as control characters.
+        shortcuts = {(chr(ord(key[5:]) & 31) if key.startswith('ctrl-') and len(key) == 6 else key): action
+                     for key, action in (shortcuts or {}).items()}
         last_refresh = time.monotonic()
 
         def filtered():

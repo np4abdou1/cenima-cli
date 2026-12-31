@@ -9,6 +9,7 @@ from typing import List, Dict, Optional, Any
 from urllib.parse import quote, urlparse, unquote, urljoin, parse_qsl, urlencode
 from bs4 import BeautifulSoup
 
+from .models import is_topcinema_host
 from .config import (
     BASE_URL, MIRROR_DOMAINS, DOMAIN_CACHE_FILE, CONFIG_DIR,
     HEADERS, AJAX_HEADERS,
@@ -246,8 +247,10 @@ class TopCinemaScraper:
         body_lower = body.lower()
         if any(bad in body_lower for bad in ("sedoparking", "hugedomains", "domain is for sale")):
             return False
-        if "topcinema" in netloc:
-            return True
+        return is_topcinema_host(netloc) or TopCinemaScraper._has_site_content(body)
+
+    @staticmethod
+    def _has_site_content(body: str) -> bool:
         return any(sig in body for sig in ("movies2023", "TopCinema", "توب سينما", "Small--Box", "Ajaxat/"))
 
     def _handle_response_redirect(self, response):
@@ -256,7 +259,7 @@ class TopCinemaScraper:
             if response and getattr(response, "url", None):
                 parsed = urlparse(response.url)
                 if parsed.scheme in ("http", "https") and parsed.netloc:
-                    is_tc = "topcinema" in parsed.netloc.lower() or self._is_topcinema_response(response)
+                    is_tc = is_topcinema_host(parsed.netloc) or self._is_topcinema_response(response)
                     if is_tc:
                         resolved = f"{parsed.scheme}://{parsed.netloc}".rstrip('/')
                         if resolved != self.base_url:
@@ -270,8 +273,11 @@ class TopCinemaScraper:
         if not url:
             return url
         try:
+            if url.startswith("topcinema:/"):
+                # Mirror-independent form saved by Watch Later.
+                return self.base_url.rstrip("/") + url[len("topcinema:"):]
             parsed = urlparse(url)
-            if "topcinema" in parsed.netloc.lower():
+            if is_topcinema_host(parsed.netloc):
                 current_parsed = urlparse(self.base_url)
                 if current_parsed.scheme and current_parsed.netloc:
                     return url.replace(
@@ -294,7 +300,9 @@ class TopCinemaScraper:
                 if html_redir:
                     url = html_redir
                     continue
-                if self._is_topcinema_response(response):
+                # Parked mirrors keep the name but serve an empty page, so a
+                # candidate must show real site content before it is trusted.
+                if self._is_topcinema_response(response) and self._has_site_content(response.text or ""):
                     parsed = urlparse(final_url)
                     return f"{parsed.scheme}://{parsed.netloc}".rstrip('/')
                 return None

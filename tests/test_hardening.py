@@ -10,7 +10,7 @@ from cenima.validation import (validate_http_url, validate_local_proxy_url,
                                safe_output_path, safe_import_file)
 from cenima.diagnostics import log_path
 from cenima.cli import CinemaCLI
-from cenima.download import available_download_qualities, explicit_quality_fallback
+from cenima.download import available_download_qualities, order_servers
 from cenima.provider import ProviderFallback
 from cenima.scraper import clean_show_title
 from cenima.settings_io import (SCHEMA_VERSION, export_settings,
@@ -114,8 +114,9 @@ class P1FeatureTests(unittest.TestCase):
     def test_available_quality_fallback(self):
         available = available_download_qualities(['1080p WEB-DL', '720p', '480p'])
         self.assertEqual(available, ['1080p', '720p', '480p'])
-        self.assertEqual(explicit_quality_fallback('720p', available), '720p')
-        self.assertEqual(explicit_quality_fallback('360p', available), 'fallback')
+        servers = [{'name': 'A (1080p)'}, {'name': 'B (1080p - 720p - 480p)'}, {'name': 'C'}]
+        self.assertEqual([s['name'][0] for s in order_servers(servers, '720p')], ['B', 'A', 'C'])
+        self.assertEqual(order_servers(servers, 'best'), servers)
 
 
 class P2FeatureTests(unittest.TestCase):

@@ -138,8 +138,8 @@ returns while in a menu. Inside text fields, `b` remains ordinary text.
 | --- | --- | --- |
 | `/history` | `/h` | Recent watch history |
 | `/continue` | `/c` | Continue watching |
-| `/library` | `/l` | Browse managed downloads |
-| `/downloads` | `/d` | Queue, retry, cancel |
+| `/library` | `/l` | Play, re-download, or remove downloaded shows and movies |
+| `/downloads` | `/d` | Live progress, retry, cancel, clean up |
 | `/watch-later` | `/wl` | Saved titles |
 | `/last-eps` | `/le` | Latest episode additions |
 | `/last-mv` | `/lm` | Latest movie additions |
@@ -170,6 +170,16 @@ Downloads provide:
 - FFprobe duration/video-packet validation
 - SHA-256 completion metadata
 - Redacted diagnostics
+
+In the live view, `r` retries, `c` cancels and `x` removes the highlighted item.
+Files are verified in a hidden staging folder and appear in the media folder only
+when complete; their temporary data is then removed. **Clean up leftover download
+data** in `/downloads` clears fragments left by older versions after confirmation.
+The preferred quality falls back to the closest one a server offers.
+
+The library groups episodes by show and offers the next downloaded episode after
+playback. `Ctrl+O` opens options: show in folder, delete, remove, or download again.
+Files on a disconnected drive stay listed until the drive returns.
 
 Downloads remain paused or recoverable after application exit. The app does not
 promise that an externally delegated IDM download is complete or managed.

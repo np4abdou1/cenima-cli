@@ -101,20 +101,23 @@ class ServerProcessor:
         except Exception:
             return None
 
-    def _handle_vidtube_pro(self, target_url, html, req_headers):
+    @staticmethod
+    def _quality_order(preferred):
+        """Best first, or the nearest quality not above the preference, then the next higher."""
+        offered = [('_x', 1080), ('_h', 720), ('_n', 480), ('_l', 240)]
+        match = re.fullmatch(r'(\d+)p', preferred or '')
+        if match:
+            wanted = int(match[1])
+            offered.sort(key=lambda entry: (entry[1] > wanted, abs(entry[1] - wanted)))
+        return offered
+
+    def _handle_vidtube_pro(self, target_url, html, req_headers, quality='best'):
         soup = BeautifulSoup(html, "html.parser")
-        
-        priorities = [
-            ('_x', '1080p'),
-            ('_h', '720p'),
-            ('_n', '480p'),
-            ('_l', '240p')
-        ]
         
         next_path = None
         links = soup.find_all('a', href=True)
         
-        for suffix, label in priorities:
+        for suffix, _ in self._quality_order(quality):
             for link in links:
                 href = link['href']
                 if href.endswith(suffix):
@@ -249,7 +252,7 @@ class ServerProcessor:
             self.last_error = f'{type(exc).__name__}: {exc}'
             return None
 
-    def extract(self, url: str, referer: str = None) -> str:
+    def extract(self, url: str, referer: str = None, quality: str = 'best') -> str:
         """Universal entrypoint: detects server type and routes to optimal extractor."""
         if not url:
             return None
@@ -306,7 +309,7 @@ class ServerProcessor:
                     try:
                         dl_resp = self.session.get(dl_url, headers=headers, timeout=10)
                         if dl_resp.status_code == 200:
-                            direct_url = self._handle_vidtube_pro(dl_url, dl_resp.text, headers)
+                            direct_url = self._handle_vidtube_pro(dl_url, dl_resp.text, headers, quality)
                             if direct_url:
                                 return direct_url
                     except Exception as exc:
@@ -317,7 +320,7 @@ class ServerProcessor:
             try:
                 resp = self.session.get(url, headers=headers, timeout=10)
                 if resp.status_code == 200:
-                    pro_url = self._handle_vidtube_pro(url, resp.text, headers)
+                    pro_url = self._handle_vidtube_pro(url, resp.text, headers, quality)
                     if pro_url: return pro_url
                     return self._handle_vidtube_one(resp.text, referer=url)
             except Exception as exc:

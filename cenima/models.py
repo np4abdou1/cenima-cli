@@ -7,14 +7,49 @@ import re
 from urllib.parse import urlsplit, urlunsplit, unquote
 
 
+# The site alternates between "topcinema", "topcinemaa" and "topcineema".
+_TOPCINEMA_NAME = r"topcine+maa?"
+# "topcineema" mirrors once had host-specific identities; saved state still holds them.
+_FORMER_MIRROR_HOSTS = ("topcineema.co", "topcineema.guru", "topcineema.com", "topcineema.info")
+
+
+def is_topcinema_host(host) -> bool:
+    return bool(re.search(_TOPCINEMA_NAME, (host or "").lower()))
+
+
+def _plain_url(parts, scheme=None, host=None) -> str:
+    return urlunsplit((scheme or parts.scheme.lower(), host or parts.netloc.lower(),
+                       unquote(parts.path).rstrip("/"), parts.query, ""))
+
+
 def canonical_content_url(url: str) -> str:
     """Normalize catalog identities, including TopCinema mirror changes."""
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
-    if re.fullmatch(r"topcinemaa?\.[a-z]+", host):
+    if re.fullmatch(_TOPCINEMA_NAME + r"\.[a-z]+", host):
         return "topcinema:" + unquote(parts.path).rstrip("/") + ("?" + parts.query if parts.query else "")
-    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(),
-                       unquote(parts.path).rstrip("/"), parts.query, ""))
+    return _plain_url(parts)
+
+
+def former_canonical_urls(url: str) -> list:
+    """Identities older versions saved for the same page on "topcineema" mirrors."""
+    if not canonical_content_url(url).startswith("topcinema:"):
+        return []
+    parts = urlsplit(url)
+    values = [_plain_url(parts, "https", host) for host in _FORMER_MIRROR_HOSTS]
+    if parts.netloc and not re.fullmatch(r"topcinemaa?\.[a-z]+", (parts.hostname or "").lower()):
+        values.insert(0, _plain_url(parts))
+    return list(dict.fromkeys(values))
+
+
+def catalog_owner(url: str) -> str:
+    """Hidden ownership marker stored beside downloaded files."""
+    return hashlib.sha256(canonical_content_url(url).encode()).hexdigest()
+
+
+def owns_catalog_item(identity, url: str) -> bool:
+    return identity == catalog_owner(url) or identity in {
+        hashlib.sha256(value.encode()).hexdigest() for value in former_canonical_urls(url)}
 
 
 def content_identity(show_url, season_number=None, episode_number=None,
@@ -22,8 +57,23 @@ def content_identity(show_url, season_number=None, episode_number=None,
     """Identity uses catalog pages, never expiring CDN playback URLs."""
     if not show_url:
         return None
+    return _content_identity(canonical_content_url(show_url), season_number,
+                             episode_number, season_part, content_type)
+
+
+def upgraded_content_identity(saved, show_url, season_number=None, episode_number=None,
+                              season_part=None, content_type="movie"):
+    """Replace a former mirror-specific identity; leave every other value alone."""
+    if saved and show_url and saved in {
+            _content_identity(value, season_number, episode_number, season_part, content_type)
+            for value in former_canonical_urls(show_url)}:
+        return content_identity(show_url, season_number, episode_number, season_part, content_type)
+    return saved
+
+
+def _content_identity(canonical, season_number, episode_number, season_part, content_type):
     kind = "episode" if season_number is not None or episode_number is not None else content_type
-    values = [canonical_content_url(show_url), kind, season_number,
+    values = [canonical, kind, season_number,
               str(episode_number) if episode_number is not None else None,
               (season_part or "").strip().casefold()]
     return "v2:" + hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()

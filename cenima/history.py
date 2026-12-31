@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import HISTORY_FILE, COMPLETED_THRESHOLD
-from .models import WatchProgress, WatchStatus, content_identity, canonical_content_url
+from .models import (WatchProgress, WatchStatus, content_identity, canonical_content_url,
+                     upgraded_content_identity)
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +83,10 @@ class HistoryManager:
                 try:
                     progress = WatchProgress(**value)
                     part = self._part(progress.season_part, progress.season_label)
-                    identity = progress.content_id or content_identity(
-                        progress.show_url, progress.season_number, progress.episode_number,
-                        part, progress.content_type)
+                    saved = (progress.show_url, progress.season_number, progress.episode_number,
+                             part, progress.content_type)
+                    identity = (upgraded_content_identity(progress.content_id, *saved)
+                                or content_identity(*saved))
                 except (ValueError, TypeError):
                     migrated[key] = value
                     continue

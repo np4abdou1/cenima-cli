@@ -60,6 +60,27 @@ def child(mode):
         time.sleep(0.5)
         return
 
+    if mode == 'library':
+        from cenima.library import MediaStore
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            app = object.__new__(cli.CinemaCLI)
+            app.config = type('Config', (), {'get_theme': lambda self: cli.THEMES['blue']})()
+            app._media_store = MediaStore(folder / 'media.sqlite3')
+            for number in (1, 2):
+                title = f'Fixture S01E0{number}'
+                app.media_store.enqueue({
+                    'catalog_url': f'https://fixture.test/{number}', 'show_url': 'https://fixture.test/show',
+                    'show_title': 'Fixture', 'download_title': title, 'content_type': 'series',
+                    'season_number': 1, 'episode_number': str(number)}, folder)
+                path = folder / (title + '.mp4')
+                path.write_bytes(b'media')
+                app.media_store.complete(app.media_store.next_pending(), path)
+            app.show_library()
+        print('LIBRARY_EXITED', flush=True)
+        time.sleep(0.5)
+        return
+
     class FixtureCatalogue:
         def search(self, query):
             return [
@@ -121,15 +142,17 @@ def exercise(python, mode, steps):
                         if win32_input:
                             # ConPTY requests Win32 input records. These are
                             # needed when a child enables VT console input.
-                            special = {'\x1b[A': (38, 72, 0), '\x1b[B': (40, 80, 0),
+                            special = {'\x0f': (79, 24, 15, 8),
+                                       '\x1b[A': (38, 72, 0), '\x1b[B': (40, 80, 0),
                                        '\r': (13, 28, 13), '\b': (8, 14, 8), '\x1b': (27, 1, 27)}
+                            control = 0
                             if token in special:
-                                vk, scan, char = special[token]
+                                vk, scan, char, control = (*special[token], 0)[:4]
                             else:
                                 vk = ord(token.upper()) if len(token.upper()) == 1 else 0
                                 scan, char = 0, ord(token)
-                            terminal.write(f'\x1b[{vk};{scan};{char};1;0;1_')
-                            terminal.write(f'\x1b[{vk};{scan};{char};0;0;1_')
+                            terminal.write(f'\x1b[{vk};{scan};{char};1;{control};1_')
+                            terminal.write(f'\x1b[{vk};{scan};{char};0;{control};1_')
                         else:
                             terminal.write(token)
                         time.sleep(0.03)
@@ -152,7 +175,7 @@ def exercise(python, mode, steps):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python', default=sys.executable)
-    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'flow', 'welcome'])
+    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'multi', 'downloads', 'library', 'flow', 'welcome'])
     args = parser.parse_args()
     if args.child:
         child(args.child)
@@ -167,6 +190,8 @@ def main():
         'fzf_retry': [('Second', 'r'), ('MENU_RESULT=1', '')],
         'multi': [('Second', '\t\x1b[B\t\r'), ('MENU_RESULT=[0, 1]', '')],
         'downloads': [('10.0%', None), ('75.0%', '\x1b'), ('DOWNLOADS_EXITED', '')],
+        'library': [('2/2', '\r'), ('S01E02', '\x0f'), ('disk', '\x1b'),
+                    ('S01E02', '\x1b'), ('2/2', '\x1b'), ('LIBRARY_EXITED', '')],
         'flow': [('Search', 'hija\r'), ('Hijack', '\x1b'), ('Search', 'exit\r')],
         'welcome': [('Search', 'x' * 45), ('xxxxx', '\x1b'), ('Search', 'exit\r'), ('FLOW_EXITED', '')],
     }

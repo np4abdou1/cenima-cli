@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import asyncio
 import argparse
+import sqlite3
 import textwrap
 import time
 import platform
@@ -24,7 +25,7 @@ from rich.cells import cell_len, set_cell_size
 
 from .scraper import TopCinemaScraper, clean_show_title
 from .history import HistoryManager
-from .models import WatchStatus, NavigationOutcome, PlaybackOutcome, canonical_content_url
+from .models import WatchStatus, NavigationOutcome, PlaybackOutcome, canonical_content_url, content_identity
 from .mpv import run_mpv_monitored
 from .picker import RichPicker, CustomPrompt, PickerAction
 from .accent import get_auto_theme
@@ -97,6 +98,20 @@ def format_seconds(secs: float) -> str:
     if h > 0:
         return f"{h:02d}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+def parse_number(value) -> float:
+    match = re.search(r'\d+(?:\.\d+)?', str(value if value is not None else ''))
+    return float(match.group()) if match else float('inf')
+
+
+def format_size(size) -> str:
+    size = float(size or 0)
+    for unit in ('B', 'KB', 'MB'):
+        if size < 1024:
+            return f"{size:.0f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
 
 
 def get_github_stars(allow_network: bool = True) -> int:
@@ -294,6 +309,41 @@ class CinemaCLI:
                 notify=notify,
                 max_concurrent=getattr(self.config, 'download_concurrency', 1))
         return self._download_worker
+
+    def _sync_worker_preferences(self):
+        """Apply saved preferences to a queue that is already running."""
+        if hasattr(self, '_download_worker'):
+            self._download_worker.max_concurrent = self.config.download_concurrency
+            self._download_worker.notifications_enabled = bool(self.config.notifications)
+
+    def _download_notice(self):
+        """One line about background work, or None. Never creates an empty queue file."""
+        if not hasattr(self, '_media_store') and not (CONFIG_DIR / 'media.sqlite3').exists():
+            return None
+        try:
+            counts = self.media_store.counts()
+        except (OSError, sqlite3.Error):
+            return None
+        waiting, active = counts.get('pending', 0), counts.get('running', 0)
+        if not waiting + active:
+            return None
+        if hasattr(self, '_download_worker') and self._download_worker.is_running():
+            return f'⬇ {active} downloading · {waiting} waiting · /downloads'
+        return f'⏸ {waiting + active} unfinished downloads · /downloads to resume'
+
+    def confirm_exit(self):
+        """Quitting pauses downloads, so say so before it happens."""
+        worker = getattr(self, '_download_worker', None)
+        if worker is None or not worker.is_running() or not worker.active:
+            return True
+        try:
+            return self.run_fzf(
+                ['Keep downloading', 'Pause downloads and exit'],
+                title=f'{len(worker.active)} downloads in progress',
+                subtitle='Paused downloads continue from where they stopped next time',
+            ) == 1
+        except KeyboardInterrupt:
+            return True
 
     @property
     def theme(self) -> Dict:
@@ -622,6 +672,7 @@ class CinemaCLI:
                         setattr(self.config, key, value)
                     if not self.config.save():
                         raise OSError('Could not save imported settings.')
+                    self._sync_worker_preferences()
                     self.run_fzf(['Back'], title='Settings imported', subtitle='Sensitive credentials are never imported.')
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     self.run_fzf(['Back'], title='Settings import failed', subtitle=str(exc))
@@ -845,10 +896,19 @@ class CinemaCLI:
     def set_download_folder(self, value, imports=()):
         from .storage import media_folder, consolidate
         target = media_folder(value)
-        if hasattr(self, '_download_worker'):
+        resume = hasattr(self, '_download_worker') and self._download_worker.is_running()
+        if resume:
             self._download_worker.shutdown()
-            if self._download_worker.thread and self._download_worker.thread.is_alive():
+            if self._download_worker.is_running():
                 raise RuntimeError('Downloads are still stopping. Try changing the folder again in a moment.')
+        try:
+            return self._move_media_folder(target, imports, consolidate)
+        finally:
+            # Whether or not the move worked, interrupted downloads carry on.
+            if resume:
+                self._download_worker.start()
+
+    def _move_media_folder(self, target, imports, consolidate):
         with self.media_store.worker_lock():
             previous = self.config.download_dir
             self.config.download_dir = str(target)
@@ -885,33 +945,7 @@ class CinemaCLI:
                 if choice == 1:
                     open_media_folder(folder)
                 elif choice == 2:
-                    quality_options = ['Best available', '1080p', '720p', '480p', '360p']
-                    quality_values = ['best', '1080p', '720p', '480p', '360p']
-                    selected_quality = self.run_fzf(
-                        quality_options,
-                        title='Preferred download quality',
-                        subtitle='Unavailable quality falls back to the closest available stream',
-                    )
-                    if selected_quality is not None:
-                        self.config.download_quality = quality_values[selected_quality]
-                    speed_options = ['Unlimited', '10 MB/s', '5 MB/s', '2 MB/s']
-                    speed_values = ['unlimited', '10MB/s', '5MB/s', '2MB/s']
-                    selected_speed = self.run_fzf(speed_options, title='Download speed limit')
-                    if selected_speed is not None:
-                        self.config.download_speed = speed_values[selected_speed]
-                    concurrency_values = [1, 2, 3]
-                    selected_concurrency = self.run_fzf(
-                        ['1 download (recommended)', '2 downloads', '3 downloads'],
-                        title='Simultaneous downloads',
-                        subtitle='Higher values share your connection and use more CPU and disk bandwidth',
-                        initial_index=max(0, min(2, getattr(self.config, 'download_concurrency', 1) - 1)),
-                    )
-                    if selected_concurrency is not None:
-                        self.config.download_concurrency = concurrency_values[selected_concurrency]
-                        if hasattr(self, '_download_worker'):
-                            self._download_worker.max_concurrent = self.config.download_concurrency
-                    if not self.config.save():
-                        raise OSError('Could not save download preferences.')
+                    self._edit_download_preferences()
                 elif choice == 3:
                     languages = ['Arabic', 'English', 'French', 'German', 'No preference']
                     values = ['ar', 'en', 'fr', 'de', '']
@@ -929,6 +963,7 @@ class CinemaCLI:
                         self.config.notifications = selected == 0
                         if not self.config.save():
                             raise OSError('Could not save notification preference.')
+                        self._sync_worker_preferences()
                 elif choice == 0:
                     CONSOLE.clear()
                     value = CustomPrompt(CONSOLE, self.theme).ask(f"Media folder [{folder}] ❯ ")
@@ -943,6 +978,31 @@ class CinemaCLI:
                     )
             except (OSError, ValueError, RuntimeError) as exc:
                 self.run_fzf(['Back'], title='Folder change could not complete', subtitle=str(exc))
+
+    def _edit_download_preferences(self):
+        """Current values are preselected; Esc leaves the remaining values unchanged."""
+        config = self.config
+        questions = [
+            ('download_quality', ['Best available', '1080p', '720p', '480p', '360p'],
+             ['best', '1080p', '720p', '480p', '360p'], 'Preferred download quality',
+             'If a server does not offer it, the closest available quality is used'),
+            ('download_speed', ['Unlimited', '10 MB/s', '5 MB/s', '2 MB/s'],
+             ['unlimited', '10MB/s', '5MB/s', '2MB/s'], 'Download speed limit',
+             'Applies to each download separately'),
+            ('download_concurrency', ['1 download (recommended)', '2 downloads', '3 downloads'],
+             [1, 2, 3], 'Simultaneous downloads',
+             'Higher values share your connection and use more CPU and disk bandwidth'),
+        ]
+        for name, labels, values, title, subtitle in questions:
+            current = getattr(config, name, values[0])
+            selected = self.run_fzf(labels, title=title, subtitle=subtitle,
+                                    initial_index=values.index(current) if current in values else 0)
+            if selected is None:
+                break
+            setattr(config, name, values[selected])
+        if not config.save():
+            raise OSError('Could not save download preferences.')
+        self._sync_worker_preferences()
 
     def _restore_media_context(self, metadata):
         self.current_overview_panel = None
@@ -991,76 +1051,314 @@ class CinemaCLI:
             finally:
                 self._resume_direct = False
 
+    @staticmethod
+    def _library_entries(rows):
+        """Movies stay single rows; episodes are grouped by show. Playable items come first."""
+        entries, shows = [], {}
+        for row in rows:
+            if row.get('episode_number') is None:
+                entries.append(row)
+                continue
+            key = str(row.get('show_title') or row['download_title']).casefold()
+            if key not in shows:
+                shows[key] = {'group': row.get('show_title') or row['download_title'], 'key': key, 'episodes': []}
+                entries.append(shows[key])
+            shows[key]['episodes'].append(row)
+        for show in shows.values():
+            show['episodes'].sort(key=lambda row: (
+                parse_number(row.get('season_number')), str(row.get('season_part') or ''),
+                parse_number(row.get('episode_number')), str(row.get('episode_number'))))
+
+        def playable(entry):
+            return any(row['available'] for row in entry.get('episodes', [entry]))
+        # The store lists newest first, and sorting is stable.
+        return sorted(entries, key=lambda entry: not playable(entry))
+
+    def _watched_lookup(self):
+        history = getattr(self, 'history', None)
+        progress = {item.content_id: item for item in history.get_recent_history(limit=100000)} if history else {}
+
+        def find(row):
+            return progress.get(content_identity(
+                row.get('show_url') or row.get('catalog_url'), row.get('season_number'),
+                row.get('episode_number'), row.get('season_part'), row.get('content_type') or 'movie'))
+        return find
+
+    @staticmethod
+    def _library_state(row):
+        return {'missing': '[red]✗ File deleted[/]', 'changed': '[yellow]⚠ File changed[/]',
+                'offline': '[yellow]⚠ Drive or folder not connected[/]'}.get(row.get('state'), '[red]✗ Unavailable[/]')
+
+    def _library_label(self, row, watched, title=None):
+        title = escape(title or row['download_title'])
+        if not row['available']:
+            return f"{title} · {self._library_state(row)}"
+        details = [format_size(row.get('bytes'))]
+        quality = row.get('quality')
+        if quality and quality != 'best':
+            details.append(str(quality))
+        if row.get('updated'):
+            details.append(time.strftime('%Y-%m-%d', time.localtime(row['updated'])))
+        progress = watched(row)
+        if progress and (progress.status == WatchStatus.COMPLETED or progress.progress_pct >= 85):
+            details.append('[green]👁 Watched[/]')
+        elif progress and progress.status == WatchStatus.IN_PROGRESS:
+            details.append(f'[yellow]⏳ {int(progress.progress_pct)}%[/]')
+        return f"{title} · " + ' · '.join(details)
+
+    def _library_entry_label(self, entry, watched):
+        if 'forget' in entry:
+            return f"🧹 Remove {len(entry['forget'])} entries whose files were deleted"
+        if 'episodes' not in entry:
+            return ('🎬 ' if entry.get('content_type') != 'series' else '📺 ') + self._library_label(entry, watched)
+        ready = [row for row in entry['episodes'] if row['available']]
+        total = len(entry['episodes'])
+        text = f"📺 {escape(entry['group'])} · {len(ready)}/{total} episodes"
+        return text + (f" · {format_size(sum(row.get('bytes') or 0 for row in ready))}" if ready
+                       else ' · [red]✗ No files available[/]')
+
     def show_library(self):
+        index = 0
         while True:
-            items = self.media_store.media()
-            if not items:
+            rows = self.media_store.media()
+            if not rows:
                 self.run_fzf(
                     ['Back'],
-                    title='No managed downloads yet',
+                    title='Your library is empty',
                     subtitle='Completed downloads appear here automatically.',
                 )
                 return
+            entries = self._library_entries(rows)
+            deleted = [row['id'] for row in rows if row.get('state') == 'missing']
+            if deleted:
+                entries.append({'forget': deleted})
+            watched = self._watched_lookup()
+            ready = [row for row in rows if row['available']]
             selected = self.run_fzf_objects(
-                items,
-                lambda row: f"{'✓' if row['available'] else '✗'} {escape(row['download_title'])} ({'Ready' if row['available'] else 'Missing / changed'})",
+                entries,
+                lambda entry: self._library_entry_label(entry, watched),
                 prompt="📁 Library ❯ ",
-                title='Local library',
-                subtitle='Offline playback · Esc back',
+                title='Library',
+                subtitle=f"{len(ready)} ready to play · {format_size(sum(row.get('bytes') or 0 for row in ready))}",
+                header='Enter: open/play · Ctrl+O: options · Esc: back',
+                initial_index=min(index, len(entries) - 1),
+                shortcuts={'ctrl-o': 'options'},
             )
+            options = isinstance(selected, PickerAction)
+            if options:
+                selected = selected.item
             if selected is None:
+                if options:
+                    continue
                 return
-            if not selected['available']:
-                self.run_fzf(
-                    ['Back'],
-                    title='Local file is missing or has changed',
-                    subtitle='Restore the original file or download the catalog item again.',
-                )
-                continue
-            self._restore_media_context(selected)
-            self.play_video(
-                selected['path'],
-                local_file=True,
-                title=selected['download_title'],
-                season_num=selected.get('season_number'),
-                ep_num=selected.get('episode_number'),
-                ep_title=selected.get('episode_title'),
-                content_type=selected.get('content_type') or 'movie',
+            index = entries.index(selected) if selected in entries else 0
+            if 'forget' in selected:
+                self._forget_library_entries(selected['forget'])
+            elif 'episodes' in selected:
+                if options:
+                    self._show_series_options(selected)
+                else:
+                    self._show_library_series(selected['key'])
+            elif options or not selected['available']:
+                self._show_library_options(selected)
+            else:
+                self._play_library_item(selected)
+
+    def _show_library_series(self, key):
+        index = None
+        while True:
+            show = next((entry for entry in self._library_entries(self.media_store.media())
+                         if entry.get('key') == key), None)
+            if show is None:
+                return
+            episodes, watched = show['episodes'], self._watched_lookup()
+            if index is None:
+                # Open on the first episode that is ready and not finished.
+                index = next((i for i, row in enumerate(episodes) if row['available'] and not (
+                    watched(row) and watched(row).status == WatchStatus.COMPLETED)), 0)
+
+            selected = self.run_fzf_objects(
+                episodes,
+                lambda row: self._library_label(row, watched),
+                prompt="🎬 Episode ❯ ",
+                title=escape(show['group']),
+                subtitle=f"{sum(row['available'] for row in episodes)}/{len(episodes)} episodes ready",
+                header='Enter: play · Ctrl+O: options · Esc: back',
+                initial_index=min(index, len(episodes) - 1),
+                shortcuts={'ctrl-o': 'options'},
             )
+            options = isinstance(selected, PickerAction)
+            if options:
+                selected = selected.item
+            if selected is None:
+                if options:
+                    continue
+                return
+            index = episodes.index(selected)
+            if options or not selected['available']:
+                self._show_library_options(selected)
+            else:
+                last = self._play_library_item(selected, episodes)
+                index = episodes.index(last)
+
+    def _play_library_item(self, row, episodes=()):
+        """Play one file and offer the next downloaded episode; return the last one played."""
+        while True:
+            self._restore_media_context(row)
+            result = self.play_video(
+                row['path'],
+                local_file=True,
+                title=row['download_title'],
+                season_num=row.get('season_number'),
+                ep_num=row.get('episode_number'),
+                ep_title=row.get('episode_title'),
+                content_type=row.get('content_type') or 'movie',
+            )
+            if result == PlaybackOutcome.FAILED:
+                self.run_fzf(['Back'], title='Playback failed', subtitle='mpv could not play this file.')
+                return row
+            position = next((i for i, item in enumerate(episodes) if item is row), None)
+            following = (None if position is None else
+                         next((item for item in episodes[position + 1:] if item['available']), None))
+            if result != PlaybackOutcome.FINISHED or following is None:
+                return row
+            if self.run_fzf([f"Play next · {escape(following['download_title'])}", 'Back to library'],
+                            title='Playback finished') != 0:
+                return row
+            row = following
+
+    def _show_library_options(self, row):
+        from .storage import show_in_folder
+        actions = (['Play', 'Show in folder', 'Delete file from disk'] if row['available']
+                   else ['Download again'])
+        # A disconnected drive can come back, so forgetting it needs the explicit action below.
+        actions += ['Remove from library (keep file)' if row.get('state') != 'missing' else 'Remove from library', 'Back']
+        hints = {'missing': 'The file was deleted or moved.',
+                 'changed': 'The file differs from the verified download. Downloading again keeps the changed copy aside.',
+                 'offline': f"Connect the drive that contains {row.get('directory')}, or download again."}
+        choice = self.run_fzf(actions, title=escape(row['download_title']),
+                              subtitle=hints.get(row.get('state'), str(row.get('path'))))
+        action = actions[choice] if isinstance(choice, int) else 'Back'
+        try:
+            if action == 'Play':
+                self._play_library_item(row)
+            elif action == 'Show in folder':
+                show_in_folder(row['path'])
+            elif action == 'Download again':
+                self._download_again([row])
+            elif action == 'Delete file from disk':
+                if self.run_fzf(['Keep file', f"Delete permanently ({format_size(row.get('bytes'))})"],
+                                title=f"Delete {escape(row['download_title'])}?",
+                                subtitle='This cannot be undone.') == 1:
+                    self.media_store.delete_media(row['id'])
+            elif action.startswith('Remove from library'):
+                self.media_store.forget_media([row['id']])
+        except (OSError, ValueError) as exc:
+            self.run_fzf(['Back'], title='Action could not complete', subtitle=str(exc))
+
+    def _show_series_options(self, show):
+        absent = [row for row in show['episodes'] if not row['available']]
+        deleted = [row['id'] for row in absent if row.get('state') == 'missing']
+        actions = (['Open episodes']
+                   + ([f'Download {len(absent)} unavailable episodes again'] if absent else [])
+                   + ([f'Remove {len(deleted)} entries whose files were deleted'] if deleted else [])
+                   + ['Back'])
+        choice = self.run_fzf(actions, title=escape(show['group']))
+        action = actions[choice] if isinstance(choice, int) else 'Back'
+        if action == 'Open episodes':
+            self._show_library_series(show['key'])
+        elif action.startswith('Download'):
+            self._download_again(absent)
+        elif action.startswith('Remove'):
+            self._forget_library_entries(deleted)
+
+    def _forget_library_entries(self, identities):
+        if self.run_fzf(['Remove from library', 'Keep them'],
+                        title=f'Remove {len(identities)} entries?',
+                        subtitle='Their files are already gone. Watch history is kept.') == 0:
+            self.media_store.forget_media(identities)
+
+    def _download_again(self, rows):
+        from .download import check_download_tools
+        try:
+            check_download_tools()
+        except RuntimeError as exc:
+            self.run_fzf(['Back'], title='Download tools required', subtitle=str(exc))
+            return
+        self._request_downloads([
+            {**row, 'manager': 'builtin' if row.get('manager') == 'idm' else row.get('manager')} for row in rows])
 
     async def show_download_queue(self):
+        # A closed or crashed session can leave jobs marked as active.
+        self.download_worker.release_interrupted()
         while True:
-            jobs = self.media_store.jobs()
-            pending = sum(job['status'] in ('pending', 'running') for job in jobs)
-            failed = sum(job['status'] in ('failed', 'cancelled') for job in jobs)
-            worker_error = self._download_worker.error if hasattr(self, '_download_worker') else ''
+            counts = self.media_store.counts()
+            active, waiting = counts.get('running', 0), counts.get('pending', 0)
+            failed = counts.get('failed', 0) + counts.get('cancelled', 0)
+            finished = counts.get('completed', 0) + counts.get('cancelled', 0) + counts.get('delegated', 0)
+            running = self.download_worker.is_running()
             choice = self.run_fzf(
                 [
-                    'Open live downloads',
-                    f'Start/resume queue ({pending})',
+                    f'Open live downloads ({active} active · {waiting} waiting)',
+                    'Queue is running' if running else f'Start/resume queue ({active + waiting})',
                     f'Retry failed/cancelled ({failed})',
+                    f'Clear finished from this list ({finished})',
+                    'Clean up leftover download data',
                     'Back',
                 ],
                 title='Downloads',
-                subtitle=worker_error or 'R: retry failed/cancelled downloads',
+                subtitle=self._worker_error() or 'r: retry failed/cancelled · Esc: back',
                 shortcuts={'r': 2},
             )
-            if choice in (None, 3):
+            if choice in (None, 5):
                 return
-            if choice == 1:
-                self.download_worker.start()
-            elif choice == 2:
-                self.download_worker.retry()
-            elif jobs:
+            if choice == 0:
                 self.show_live_downloads()
-            elif choice == 0:
-                self.run_fzf(['Back'], title='No queued downloads')
+            elif choice == 1 and not running:
+                if active + waiting:
+                    self.download_worker.start()
+                    self._worker_error(wait=True)
+                    self.show_live_downloads()
+                else:
+                    self.run_fzf(['Back'], title='Nothing is waiting to download')
+            elif choice == 2:
+                if failed:
+                    self.download_worker.retry()
+                    self.show_live_downloads()
+                else:
+                    self.run_fzf(['Back'], title='No failed downloads')
+            elif choice == 3 and finished:
+                removed = self.media_store.clear_finished()
+                self.run_fzf(['Back'], title=f'{removed} entries cleared',
+                             subtitle='Your files and library are unchanged.')
+            elif choice == 4:
+                self._clean_leftovers()
+
+    def _clean_leftovers(self):
+        from .storage import leftover_files, remove_leftovers
+        with CONSOLE.status('Looking for leftover download data…'):
+            files = leftover_files(self.media_store, self.config.download_dir)
+            size = sum(path.stat().st_size for path in files if path.exists())
+        if not files:
+            self.run_fzf(['Back'], title='Nothing to clean up')
+            return
+        if self.run_fzf(
+            ['Keep', f'Delete leftovers ({format_size(size)})'],
+            title='Clean up leftover download data?',
+            subtitle='Only fragments of finished downloads. Videos, unfinished downloads and recovered copies are kept.',
+        ) == 1:
+            self.run_fzf(['Back'], title=f'{format_size(remove_leftovers(files))} freed')
 
     def _retry_download(self, identity):
         latest = next((job for job in self.media_store.jobs() if job['id'] == identity), None)
         if latest and latest['status'] in ('failed', 'cancelled'):
             return self.download_worker.retry(identity)
         return False
+
+    def _cancel_download(self, identity):
+        if self.download_worker.cancel(identity) is False:
+            self.run_fzf(['Back'], title='This download could not be cancelled here',
+                         subtitle='It has finished, or another cenima-cli window is running it.')
 
     def show_live_downloads(self):
         while True:
@@ -1072,38 +1370,50 @@ class CinemaCLI:
                 jobs,
                 format_func=self._download_row,
                 title='Live downloads',
-                subtitle='Enter: actions · r: retry · Esc: back',
+                subtitle='Enter: actions · r: retry · c: cancel · x: remove · Esc: back',
                 header=self._download_row,
                 initial_index=next((i for i, job in enumerate(jobs)
                                     if job['status'] == 'running'),
                                    next((i for i, job in enumerate(jobs)
                                          if job['status'] == 'pending'), 0)),
-                shortcuts={'r': 'retry'},
+                shortcuts={'r': 'retry', 'c': 'cancel', 'x': 'remove', 'q': 'back'},
                 refresh_items=self.media_store.jobs,
                 item_key=lambda job: job['id'],
             )
             if selected is None:
                 return
-            shortcut = isinstance(selected, PickerAction)
+            shortcut = selected.action if isinstance(selected, PickerAction) else None
+            if shortcut == 'back':
+                return
             if shortcut:
                 selected = selected.item
+                if selected is None:
+                    continue
             elif isinstance(selected, int):
                 selected = jobs[selected]
             latest = next((job for job in self.media_store.jobs() if job['id'] == selected['id']), None)
             if latest is None:
                 continue
-            if shortcut:
-                self._retry_download(latest['id'])
-                continue
             status = latest['status']
             retryable = status in ('failed', 'cancelled')
+            cancellable = status in ('pending', 'running')
+            if shortcut:
+                if shortcut == 'retry':
+                    self._retry_download(latest['id'])
+                elif shortcut == 'cancel' and cancellable:
+                    self._cancel_download(latest['id'])
+                elif shortcut == 'remove' and status != 'running':
+                    self.media_store.remove_job(latest['id'])
+                continue
             actions = (
-                ['Retry item'] + (['View error'] if latest['error'] else []) + ['Back']
-                if retryable
-                else ['Cancel item', 'Back']
-                if status in ('pending', 'running')
-                else ['Back']
+                ['Retry item'] + (['View error'] if latest['error'] else []) if retryable
+                else ['Cancel item'] if cancellable
+                else ['Download here instead'] if status == 'delegated'
+                else []
             )
+            if status != 'running':
+                actions.append('Remove from this list')
+            actions.append('Back')
             detail = latest['error'] or latest.get('progress') or status
             decision = self.run_fzf(
                 actions,
@@ -1111,11 +1421,17 @@ class CinemaCLI:
                 subtitle=detail[:200],
                 shortcuts={'r': 0} if retryable else None,
             )
-            if decision == 0 and retryable:
+            action = actions[decision] if decision is not None else 'Back'
+            if action == 'Retry item':
                 self._retry_download(latest['id'])
-            elif decision == 0 and actions[0] == 'Cancel item':
-                self.download_worker.cancel(latest['id'])
-            elif decision is not None and actions[decision] == 'View error':
+            elif action == 'Cancel item':
+                self._cancel_download(latest['id'])
+            elif action == 'Download here instead':
+                self.media_store.request({**latest, 'manager': 'builtin'}, latest['directory'])
+                self.download_worker.start()
+            elif action == 'Remove from this list':
+                self.media_store.remove_job(latest['id'])
+            elif action == 'View error':
                 lines = [
                     part
                     for line in latest['error'].splitlines()
@@ -1124,7 +1440,7 @@ class CinemaCLI:
                 result = self.run_fzf(
                     lines or ['No diagnostics'],
                     title='Transfer failure',
-                    subtitle='Enter / Esc: return',
+                    subtitle='r: retry · Enter / Esc: return',
                     shortcuts={'r': 'retry'},
                 )
                 if isinstance(result, PickerAction):
@@ -1157,7 +1473,7 @@ class CinemaCLI:
         if show_bar:
             filled = int(percentage / 100 * bar_width) if percentage is not None else 0
             amount = '[' + '#' * filled + '-' * (bar_width - filled) + '] ' + amount
-        status = {'pending': 'Queued', 'running': 'Active'}.get(job['status'], job['status'].title())
+        status = {'pending': 'Queued', 'running': 'Active', 'delegated': 'In IDM'}.get(job['status'], job['status'].title())
         title = ''.join(ch if ch.isprintable() else ' ' for ch in str(job['download_title']))
         if cell_len(title) > title_width:
             title = set_cell_size(title, title_width - 1) + '…'
@@ -1221,8 +1537,8 @@ class CinemaCLI:
         CONSOLE.print("[dim]/last-eps    - Browse latest added episodes[/dim]")
         CONSOLE.print("[dim]/last-mv     - Browse latest added movies[/dim]")
         CONSOLE.print("[dim]/watch-later - Open your saved Watch Later list[/dim]")
-        CONSOLE.print("[dim]/downloads   - Manage background download queue[/dim]")
-        CONSOLE.print("[dim]/library     - Play downloaded offline media[/dim]")
+        CONSOLE.print("[dim]/downloads   - Live progress, retry, cancel, and clean up downloads[/dim]")
+        CONSOLE.print("[dim]/library     - Play, re-download, or remove downloaded shows and movies[/dim]")
         CONSOLE.print("[dim]/settings    - Configure media folder, quality, subtitles[/dim]")
         CONSOLE.print("[dim]/doctor      - Run environment diagnostics[/dim]")
         CONSOLE.print("[dim]/theme       - Change color theme[/dim]")
@@ -1246,6 +1562,9 @@ class CinemaCLI:
             self.banner()
             theme = self.theme
             CONSOLE.print(f"[{theme['primary']}]Search [dim]• movies • series • anime[/dim][/{theme['primary']}]")
+            notice = self._download_notice()
+            if notice:
+                CONSOLE.print(f"[dim]{notice}[/dim]")
             custom_prompt = CustomPrompt(CONSOLE, theme)
 
             if not hasattr(self, 'search_history'):
@@ -1264,6 +1583,8 @@ class CinemaCLI:
                     self.search_history.append(query)
 
             if query.lower() in ('exit', 'quit', '/exit', '/quit'):
+                if not self.confirm_exit():
+                    continue
                 self.goodbye()
                 sys.exit(0)
 
@@ -1632,9 +1953,10 @@ class CinemaCLI:
         )
 
         while True:
+            badge = self._download_badges()
             selected = self.run_fzf_objects(
                 episodes,
-                self._format_episode_label,
+                lambda episode: self._format_episode_label(episode) + badge(episode),
                 prompt="🎬 Episode ❯ ",
                 title=escape(f"{self.current_show_title} — {season_label}"),
                 header=f"{len(episodes)} episodes · Enter: play · d: download · m: multi-select · Esc: back",
@@ -1694,9 +2016,19 @@ class CinemaCLI:
             if self.run_fzf(["Retry playback", "Back to Episodes"], title="Playback unavailable") != 0:
                 return PlaybackOutcome.CANCELLED
 
+    def _download_badges(self):
+        """Mark catalog episodes that are already downloaded or waiting in the queue."""
+        try:
+            known = self.media_store.library_status()
+        except (OSError, sqlite3.Error):
+            known = {}
+        labels = {'available': ' [green]✓ Downloaded[/]', 'active': ' [cyan]⬇ In queue[/]'}
+        return lambda episode: labels.get(known.get(canonical_content_url(str(episode.get('url') or ''))), '')
+
     async def download_episode_batch(self, episodes, season):
         """Let the user choose episodes without assuming the whole season."""
-        formatted = [self._format_episode_label(episode) for episode in episodes]
+        badge = self._download_badges()
+        formatted = [self._format_episode_label(episode) + badge(episode) for episode in episodes]
         chosen = self.run_fzf(
             formatted,
             prompt="⬇️ Episodes ❯ ",
@@ -1730,20 +2062,19 @@ class CinemaCLI:
             if choice is None:
                 return
             manager = managers[choice]
-        directory = str(Path(getattr(self.config, 'download_dir', None) or (Path.home() / 'Downloads' / 'cenima-cli')).expanduser())
+        records = []
         for item, season in entries:
             ep_num = self._normalize_episode_number(item.get('episode_number') or item.get('display_number')) if season else None
-            title = media_title(
-                self.current_show_title,
-                (season or {}).get('season_number'),
-                ep_num,
-                (season or {}).get('season_part'),
-            )
-            self.media_store.enqueue({
+            records.append({
                 'catalog_url': item['url'],
                 'show_url': getattr(self, 'current_show_url', None) or item.get('url'),
                 'show_title': self.current_show_title,
-                'download_title': title,
+                'download_title': media_title(
+                    self.current_show_title,
+                    (season or {}).get('season_number'),
+                    ep_num,
+                    (season or {}).get('season_part'),
+                ),
                 'content_type': 'series' if season else 'movie',
                 'season_number': (season or {}).get('season_number'),
                 'season_part': (season or {}).get('season_part'),
@@ -1751,18 +2082,46 @@ class CinemaCLI:
                 'episode_number': ep_num,
                 'episode_title': item.get('title') if season else None,
                 'manager': manager,
-                'quality': (self.config.download_quality if isinstance(getattr(self.config, 'download_quality', None), str) else 'best'),
-                'speed': (self.config.download_speed if isinstance(getattr(self.config, 'download_speed', None), str) else 'unlimited'),
-            }, directory)
+            })
+        self._request_downloads(records)
 
+    def _request_downloads(self, records):
+        """Queue records with current preferences and report what really happened."""
+        def preference(name, default):
+            value = getattr(self.config, name, None)
+            return value if isinstance(value, str) and value else default
+        directory = Path(preference('download_dir', str(Path.home() / 'Downloads' / 'cenima-cli'))).expanduser()
+        quality, speed = preference('download_quality', 'best'), preference('download_speed', 'unlimited')
+        totals = {'queued': 0, 'active': 0, 'available': 0}
+        for record in records:
+            _, outcome = self.media_store.request({**record, 'quality': quality, 'speed': speed}, directory)
+            totals[outcome] += 1
+        parts = [text for text in (
+            f"{totals['queued']} added" if totals['queued'] else '',
+            f"{totals['active']} already in the queue" if totals['active'] else '',
+            f"{totals['available']} already in your library" if totals['available'] else '',
+        ) if text]
+        if not totals['queued'] and not totals['active']:
+            self.run_fzf(['Back'], title='Already downloaded', subtitle=' · '.join(parts) + ' · /library')
+            return
         self.download_worker.start()
+        parts.append(self._worker_error(wait=True) or '/downloads shows live progress')
         choice = self.run_fzf(
             ['Keep browsing', 'Open Downloads'],
-            title='Queued in background',
-            subtitle='/downloads shows live progress, retry and cancel controls',
+            title='Queued in background' if totals['queued'] else 'Already in the queue',
+            subtitle=' · '.join(parts),
         )
         if choice == 1:
-            await self.show_download_queue()
+            self.show_live_downloads()
+
+    def _worker_error(self, wait=False):
+        worker = getattr(self, '_download_worker', None)
+        error = worker.startup_error() if worker is not None and wait else getattr(worker, 'error', '')
+        if not isinstance(error, str) or not error:
+            return ''
+        if 'another session' in error:
+            return 'Another cenima-cli window is running the queue and will download these'
+        return error
 
     async def run_download_queue(self, retry_failed=False):
         self.download_worker.start(retry_failed=retry_failed)
@@ -2085,11 +2444,18 @@ def main(argv=None):
         cli = CinemaCLI()
         cli.no_animation = bool(args.no_animation or os.environ.get('CINEMA_REDUCED_MOTION') == '1')
         try:
-            asyncio.run(cli.search_flow())
-        except KeyboardInterrupt:
-            cli.goodbye()
+            while True:
+                try:
+                    asyncio.run(cli.search_flow())
+                    break
+                except KeyboardInterrupt:
+                    if cli.confirm_exit():
+                        cli.goodbye()
+                        break
         finally:
             if hasattr(cli, '_download_worker'):
+                if cli._download_worker.active:
+                    CONSOLE.print('[dim]Pausing downloads…[/dim]')
                 cli._download_worker.shutdown()
 
 
