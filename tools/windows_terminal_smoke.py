@@ -82,6 +82,14 @@ def child(mode):
         return
 
     class FixtureCatalogue:
+        base_url = 'https://fixture.test'
+
+        def check_address(self):
+            return self.base_url
+
+        def search_page(self, query, page=1, quick=False):
+            return {'results': self.search(query), 'more': False}
+
         def search(self, query):
             return [
                 {'title': 'Hijack عربي', 'type': 'series', 'url': 'https://fixture.test/one', 'metadata': {}},

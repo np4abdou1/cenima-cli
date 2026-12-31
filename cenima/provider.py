@@ -1,19 +1,29 @@
 """Small provider contract with mirror fallback and health isolation."""
 
+import threading
+import time
 from urllib.parse import urlsplit
 
 from .config import MIRROR_DOMAINS
 from .scraper import TopCinemaScraper
+
+# Every provider already looks for the working address by itself, so a dead
+# connection must not repeat that for each known mirror.
+TIME_LIMIT = 25.0
 
 
 class ProviderFallback:
     def __init__(self, mirrors=None):
         self.mirrors = list(mirrors or MIRROR_DOMAINS)
         self._providers = {}
+        self._lock = threading.Lock()
+        self._active = None
         self.failed = set()
-        self.base_url = self.mirrors[0] if self.mirrors else ''
 
     def __getattr__(self, operation):
+        if operation.startswith('_'):
+            raise AttributeError(operation)
+
         def delegated(*args, **kwargs):
             url = kwargs.pop('url', None)
             if args and isinstance(args[-1], dict):
@@ -21,29 +31,54 @@ class ProviderFallback:
             return self.call(operation, *args, url=url, **kwargs)
         return delegated
 
+    @property
+    def base_url(self):
+        """The address in use now; mirrors redirect to it."""
+        provider = self._providers.get(self._active)
+        if provider is not None:
+            return provider.base_url
+        return self.mirrors[0] if self.mirrors else ''
+
     def _provider(self, base):
-        if base not in self._providers:
-            self._providers[base] = TopCinemaScraper(base_url=base)
-        return self._providers[base]
+        with self._lock:
+            if base not in self._providers:
+                self._providers[base] = TopCinemaScraper(base_url=base)
+            return self._providers[base]
 
     def _bases(self, url=None):
+        ordered = list(self.mirrors)
         if url:
             host = (urlsplit(url).hostname or '').lower()
-            for mirror in self.mirrors:
-                mirror_host = (urlsplit(mirror).hostname or '').lower()
-                if host == mirror_host:
-                    return [mirror] + [item for item in self.mirrors if item != mirror]
-        return self.mirrors
+            ordered.sort(key=lambda mirror: (urlsplit(mirror).hostname or '').lower() != host)
+        if self._active in ordered:
+            # The provider that answered last knows the current address.
+            ordered.remove(self._active)
+            ordered.insert(0, self._active)
+        return ordered
+
+    @staticmethod
+    def _address(provider):
+        address = getattr(provider, 'base_url', None)
+        return address if isinstance(address, str) else id(provider)
 
     def call(self, operation, *args, url=None, **kwargs):
         last_error = None
+        asked = set()
+        started = time.monotonic()
         for base in self._bases(url):
+            if asked and time.monotonic() - started > TIME_LIMIT:
+                break
             try:
                 provider = self._provider(base)
-                method = getattr(provider, operation)
-                result = method(*args, **kwargs)
+                if self._address(provider) in asked:
+                    continue
+                asked.add(self._address(provider))
+                result = getattr(provider, operation)(*args, **kwargs)
+                asked.add(self._address(provider))
                 self.failed.discard(base)
-                if result:
+                self._active = base
+                # An empty search is an answer, not a reason to ask every mirror.
+                if result or operation in ('search', 'search_page'):
                     return result
             except Exception as exc:
                 last_error = exc
@@ -54,6 +89,14 @@ class ProviderFallback:
 
     def search(self, query, **kwargs):
         return self.call('search', query, **kwargs)
+
+    def check_address(self, candidate=None):
+        """Verify the saved address, or adopt a given one. Returns it, or None if unreachable."""
+        base = self._bases()[0]
+        found = self._provider(base).check_address(candidate)
+        if found:
+            self._active = base
+        return found
 
     def details(self, url):
         return self.call('get_show_details', url)

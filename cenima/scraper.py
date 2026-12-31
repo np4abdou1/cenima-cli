@@ -18,6 +18,13 @@ from .config import (
 
 logger = logging.getLogger(__name__)
 
+SEARCH_LIMIT = 30  # The title search never returns more cards than this.
+
+
+class SiteUnavailable(ConnectionError):
+    """No address of the site gave a usable answer."""
+
+
 
 def clean_text(text: str) -> str:
     if not text:
@@ -329,7 +336,19 @@ class TopCinemaScraper:
                     return self.base_url
             except Exception:
                 pass
+        self._find_address()
+        return self.base_url
 
+    def check_address(self, candidate: Optional[str] = None) -> Optional[str]:
+        """Confirm the address in use (or adopt a given one); None when nothing answers."""
+        found = self._probe_candidate(candidate or self.base_url)
+        if found:
+            self._set_active_domain(found)
+            self._save_domain_cache(found)
+            return found
+        return None if candidate else self._find_address()
+
+    def _find_address(self) -> Optional[str]:
         candidates = []
         for item in [self.base_url, BASE_URL, *MIRROR_DOMAINS]:
             norm = (item or "").rstrip('/')
@@ -345,7 +364,7 @@ class TopCinemaScraper:
                     self._set_active_domain(resolved)
                     self._save_domain_cache(resolved)
                     return resolved
-            return self.base_url
+            return None
 
         pool = ThreadPoolExecutor(max_workers=min(8, len(candidates)))
         try:
@@ -362,7 +381,7 @@ class TopCinemaScraper:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-        return self.base_url
+        return None
 
     def _request(self, method: str, url: str, allow_failover: bool = True, **kwargs):
         """Execute GET/POST with domain normalization, redirect following, and auto-failover."""
@@ -374,11 +393,22 @@ class TopCinemaScraper:
             fn = self.session.post if method.upper() == "POST" else self.session.get
             resp = fn(target_url, **req_kwargs)
             final_url = str(getattr(resp, "url", "") or target_url)
-            if getattr(resp, "status_code", 0) == 200 and method.upper() == "GET":
+            is_post = method.upper() == "POST"
+            if getattr(resp, "status_code", 0) == 200:
                 html_redir = self._extract_html_redirect(getattr(resp, "text", ""), final_url)
                 if html_redir:
-                    resp = self.session.get(html_redir, **req_kwargs)
+                    resp = self.session.get(html_redir, **({"timeout": req_kwargs["timeout"]} if is_post else req_kwargs))
+                    final_url = str(getattr(resp, "url", "") or html_redir)
             self._handle_response_redirect(resp)
+            if is_post and urlparse(final_url).netloc != urlparse(target_url).netloc:
+                # A moved site drops the form data and may answer with its homepage,
+                # so the same request is repeated at the new address.
+                moved = urlparse(self.base_url)
+                if moved.netloc != urlparse(target_url).netloc:
+                    resp = self.session.post(
+                        urlparse(target_url)._replace(scheme=moved.scheme, netloc=moved.netloc).geturl(),
+                        **self._readdress(req_kwargs, target_url))
+                    self._handle_response_redirect(resp)
             return resp
 
         fail_statuses = (403, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526)
@@ -398,20 +428,22 @@ class TopCinemaScraper:
             new_base = self._discover_domain(force=True)
             if new_base and new_base != old_base:
                 new_url = url.replace(old_base, new_base) if old_base in url else self._normalize_url_domain(url)
-                retry_kwargs = dict(kwargs)
-                if "headers" in retry_kwargs and isinstance(retry_kwargs["headers"], dict):
-                    h = dict(retry_kwargs["headers"])
-                    if "Referer" in h and old_base in h["Referer"]:
-                        h["Referer"] = h["Referer"].replace(old_base, new_base)
-                    if "Origin" in h and old_base in h["Origin"]:
-                        h["Origin"] = h["Origin"].replace(old_base, new_base)
-                    retry_kwargs["headers"] = h
-                return _send(new_url, retry_kwargs)
+                return _send(new_url, self._readdress(kwargs, old_base))
 
         if last_exc is not None:
             raise last_exc
         return response
     
+    def _readdress(self, kwargs: dict, old_url: str) -> dict:
+        """Point Referer and Origin at the current address."""
+        headers = kwargs.get("headers")
+        if not isinstance(headers, dict):
+            return dict(kwargs)
+        old = "{0.scheme}://{0.netloc}".format(urlparse(old_url))
+        return {**kwargs, "headers": {
+            key: value.replace(old, self.base_url) if key in ("Referer", "Origin") and isinstance(value, str) else value
+            for key, value in headers.items()}}
+
     def _get_endpoint(self, endpoint_type: str) -> str:
         base = self.base_url.rstrip('/')
         endpoints = {
@@ -422,64 +454,69 @@ class TopCinemaScraper:
         return endpoints.get(endpoint_type, "")
     
     def search(self, query: str, content_type: Optional[str] = None) -> List[Dict]:
-        results = []
-        seen_urls = set()
+        return self.search_page(query, content_type=content_type)["results"]
 
-        # Method 1: AJAX Searching.php endpoint
+    def search_page(self, query: str, page: int = 1, content_type: Optional[str] = None,
+                    quick: bool = False) -> Dict:
+        """One batch of results as {"results": [...], "more": bool}.
+
+        Page 1 is the site's own title search, limited to 30 titles. Later pages
+        come from its search listing, which mixes shows with single episodes.
+        ``quick`` skips the slower listing when the title search finds nothing.
+        """
+        errors = []
+        if page <= 1:
+            headers = {**AJAX_HEADERS, "Referer": self.base_url, "Origin": self.base_url}
+            cards = self._search_cards(errors, "/Searching.php", "POST", self._get_endpoint("search"),
+                                       data={"query": query, "search": query, "type": content_type or "all"},
+                                       headers=headers)
+            results = self._search_results(cards or [], content_type)
+            if results or (quick and cards is not None):
+                return {"results": results, "more": len(cards) >= SEARCH_LIMIT}
+        url = f"{self.base_url}/search/?query={quote(query)}"
+        if content_type:
+            url += f"&type={content_type}"
+        # The title search has no pages, so its follow-up starts with the listing's first page.
+        listing = max(1, page - 1)
+        if listing > 1:
+            url += f"&offset={listing}"
+        soup = self._search_soup(errors, "/search", "GET", url)
+        if soup is None:
+            if page <= 1 and len(errors) < 2:
+                return {"results": [], "more": False}
+            raise SiteUnavailable("The site did not answer the search. Check your connection, then retry.")
+        later = [int(number) for link in soup.select(".page-numbers[href], .page-numbers a[href]")
+                 for number in re.findall(r"offset=(\d+)", link["href"])]
+        return {"results": self._search_results(soup.select(".Small--Box"), content_type),
+                "more": any(number > listing for number in later)}
+
+    def _search_soup(self, errors, expected_path, method, url, **kwargs):
+        """The parsed answer, or None when the reply did not come from the search page."""
         try:
-            data = {"query": query, "search": query, "type": content_type or "all"}
-            ajax_headers = AJAX_HEADERS.copy()
-            ajax_headers["Referer"] = self.base_url
-            ajax_headers["Origin"] = self.base_url
-            
-            response = self._request(
-                "POST",
-                self._get_endpoint("search"),
-                data=data,
-                headers=ajax_headers,
-                timeout=REQUEST_TIMEOUT,
-                allow_redirects=True
-            )
-            self._handle_response_redirect(response)
-            
-            if response.status_code == 200:
-                soup = BeautifulSoup(response.text, "html.parser")
-                for item in soup.select(".Small--Box"):
-                    result = self._parse_search_result(item)
-                    if result and result["url"] not in seen_urls:
-                        if content_type and result.get("type") != content_type:
-                            continue
-                        seen_urls.add(result["url"])
-                        results.append(result)
+            response = self._request(method, url, **kwargs)
+            final_path = urlparse(str(getattr(response, "url", "") or url)).path
+            if response.status_code == 200 and expected_path in final_path:
+                return BeautifulSoup(response.text, "html.parser")
+            errors.append(f"HTTP {response.status_code} from {final_path or '/'}")
         except Exception as exc:
-            logger.debug("AJAX search failed for %r: %s", query, exc)
+            errors.append(str(exc))
+        logger.debug("Search request failed: %s", errors[-1])
+        return None
 
-        # Method 2: Fallback GET search page if AJAX returns no results
-        if not results:
-            try:
-                get_url = f"{self.base_url}/search/?query={quote(query)}"
-                if content_type:
-                    get_url += f"&type={content_type}"
-                
-                response = self._request(
-                    "GET",
-                    get_url,
-                    timeout=REQUEST_TIMEOUT,
-                    allow_redirects=True
-                )
-                self._handle_response_redirect(response)
-                if response.status_code == 200:
-                    soup = BeautifulSoup(response.text, "html.parser")
-                    for item in soup.select(".Small--Box"):
-                        result = self._parse_search_result(item)
-                        if result and result["url"] not in seen_urls:
-                            if content_type and result.get("type") != content_type:
-                                continue
-                            seen_urls.add(result["url"])
-                            results.append(result)
-            except Exception as exc:
-                logger.debug("Fallback GET search failed for %r: %s", query, exc)
+    def _search_cards(self, errors, expected_path, method, url, **kwargs):
+        soup = self._search_soup(errors, expected_path, method, url, **kwargs)
+        return None if soup is None else soup.select(".Small--Box")
 
+    def _search_results(self, cards, content_type=None) -> List[Dict]:
+        results, seen_urls = [], set()
+        for card in cards:
+            result = self._parse_search_result(card)
+            if not result or result["url"] in seen_urls:
+                continue
+            if content_type and result.get("type") != content_type:
+                continue
+            seen_urls.add(result["url"])
+            results.append(result)
         return self._deduplicate_search_results(results)
 
     def _deduplicate_search_results(self, results: List[Dict]) -> List[Dict]:

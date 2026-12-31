@@ -10,11 +10,13 @@ import asyncio
 import argparse
 import sqlite3
 import textwrap
+import threading
 import time
 import platform
 import urllib.request
-from difflib import SequenceMatcher
+from difflib import get_close_matches
 from pathlib import Path
+from urllib.parse import unquote
 from typing import List, Any, Optional, Dict
 from rich.console import Console, Group
 from rich.text import Text
@@ -27,6 +29,7 @@ from .scraper import TopCinemaScraper, clean_show_title
 from .history import HistoryManager
 from .models import WatchStatus, NavigationOutcome, PlaybackOutcome, canonical_content_url, content_identity
 from .mpv import run_mpv_monitored
+from .search import RecentSearches
 from .picker import RichPicker, CustomPrompt, PickerAction
 from .accent import get_auto_theme
 from .health import ServerHealthChecker, LIVE, SLOW, OFFLINE
@@ -42,14 +45,19 @@ from .config import (
 class _LazyScraper:
     def __init__(self):
         self._instance = None
-        self.base_url = ''
+        self._lock = threading.Lock()
+
+    @property
+    def base_url(self):
+        # Drawing the interface must not start a network-backed provider.
+        return self._instance.base_url if self._instance is not None else ''
 
     def _get_instance(self):
-        if self._instance is None:
-            from .provider import ProviderFallback
-            self._instance = ProviderFallback()
-            self.base_url = self._instance.base_url
-        return self._instance
+        with self._lock:
+            if self._instance is None:
+                from .provider import ProviderFallback
+                self._instance = ProviderFallback()
+            return self._instance
 
     def __getattr__(self, name):
         return getattr(self._get_instance(), name)
@@ -279,7 +287,6 @@ class CinemaCLI:
         self.current_episode_index = 0
         self.current_season = None
         self.github_stars = get_github_stars(allow_network=False)
-        import threading
         threading.Thread(target=self._refresh_stars_background, daemon=True).start()
         self.check_deps()
 
@@ -290,6 +297,14 @@ class CinemaCLI:
                 self.github_stars = stars
         except Exception:
             pass
+
+    @staticmethod
+    def check_site_address():
+        """Follow a moved site before the first search needs it."""
+        try:
+            scraper.check_address()
+        except Exception as exc:
+            logger.debug('Address check failed: %s', exc)
 
     @property
     def media_store(self):
@@ -1489,18 +1504,8 @@ class CinemaCLI:
         return escape(set_cell_size('  '.join(columns), width))
 
     async def search_and_open(self, query: str):
-        self.banner()
-        theme = self.theme
-        self.log("🔄", f"Searching '{query}'...")
-        results = await self._load_with_retry(
-            "Searching watch history", scraper.search, query,
-            empty_message="No matching title found. Retry or return to history.",
-        )
-        if results:
-            await self.show_details_flow(results[0])
-        else:
-            self.log("⚠️", "No matching show found", theme['error'])
-            await asyncio.sleep(1.5)
+        """Open the title with exactly this name, or let the user pick from the results."""
+        return await self.search_titles(query, open_exact=True)
 
     def theme_selector(self):
         theme_names = list(THEMES.keys())
@@ -1557,7 +1562,17 @@ class CinemaCLI:
         CONSOLE.print("")
         input("Press Enter to continue...")
 
+    def _unknown_command(self, query):
+        known = ['/history', '/continue', '/last-eps', '/last-mv', '/watch-later', '/downloads', '/library',
+                 '/settings', '/doctor', '/theme', '/help', '/version', '/export', '/import', '/folder']
+        close = get_close_matches(query.lower().split()[0], known, n=1, cutoff=0.5)
+        self.run_fzf(['Back'], title=escape(f'Unknown command: {query}'),
+                     subtitle=f"Did you mean {close[0]}? " if close else '/help lists every command')
+
     async def search_flow(self):
+        if not getattr(self, '_address_checked', False):
+            self._address_checked = True
+            threading.Thread(target=self.check_site_address, daemon=True).start()
         while True:
             self.banner()
             theme = self.theme
@@ -1567,8 +1582,12 @@ class CinemaCLI:
                 CONSOLE.print(f"[dim]{notice}[/dim]")
             custom_prompt = CustomPrompt(CONSOLE, theme)
 
+            recent = RecentSearches()
+            remember = getattr(self.config, 'remember_searches', True)
             if not hasattr(self, 'search_history'):
-                self.search_history = []
+                self.search_history = recent.load() if remember else []
+            if self.search_history:
+                CONSOLE.print("[dim]↑ recent searches[/dim]")
 
             query = custom_prompt.ask(
                 f"[{theme['accent']}]❯[/{theme['accent']}]",
@@ -1578,9 +1597,9 @@ class CinemaCLI:
             if not query:
                 continue
 
-            if not query.startswith('/'):
-                if not self.search_history or self.search_history[-1] != query:
-                    self.search_history.append(query)
+            query = query.strip()
+            if not query:
+                continue
 
             if query.lower() in ('exit', 'quit', '/exit', '/quit'):
                 if not self.confirm_exit():
@@ -1589,116 +1608,92 @@ class CinemaCLI:
                 sys.exit(0)
 
             if query.startswith('/'):
-                if await self.handle_command(query):
-                    continue
-
-            self.log("🔄", "Fetching results...")
-
-            with Progress(
-                SpinnerColumn("dots2"),
-                TextColumn("[progress.description]{task.description}"),
-                console=CONSOLE,
-                transient=True
-            ) as progress:
-                progress.add_task(f"[{theme['primary']}]Searching...", total=None)
-                try:
-                    results = await asyncio.to_thread(scraper.search, query)
-                except Exception as e:
-                    CONSOLE.print(f"[{theme['error']}]✗ Search failed: {e}[/{theme['error']}]")
-                    await asyncio.sleep(2)
-                    continue
-
-            if not results:
-                self.log("⚠️", "No results found", f"{theme['error']}")
-                await asyncio.sleep(1.5)
+                if not await self.handle_command(query):
+                    self._unknown_command(query)
                 continue
 
-            def get_relevance_score(result, search_query):
-                title = clean_show_title(result['title']).lower()
-                query_lower = search_query.lower().strip()
-                norm_title = re.sub(r'[\W_]+', ' ', title).strip()
-                norm_query = re.sub(r'[\W_]+', ' ', query_lower).strip()
-                rating = float(result.get('metadata', {}).get('rating') or result.get('metadata', {}).get('imdb_rating') or 0)
-                similarity = SequenceMatcher(None, norm_title, norm_query).ratio()
-                query_tokens = set(norm_query.split())
-                title_tokens = set(norm_title.split())
+            self.search_history = [item for item in self.search_history
+                                   if item.casefold() != query.casefold()] + [query]
+            if remember:
+                recent.add(query)
 
-                if norm_query and (norm_title == norm_query or title == query_lower):
-                    return (0, -rating, -similarity)
-                elif norm_query and (norm_title.startswith(norm_query) or title.startswith(query_lower)):
-                    return (1, -similarity, -rating)
-                elif norm_query and (norm_query in norm_title or query_lower in title):
-                    return (2, -similarity, -rating)
-                elif query_tokens and query_tokens.issubset(title_tokens):
-                    return (3, -similarity, -rating)
-                elif similarity >= 0.72:
-                    return (4, -similarity, -rating)
-                else:
-                    return (5, -similarity, -rating)
+            await self.search_titles(query)
 
-            results.sort(key=lambda r: get_relevance_score(r, query))
+    async def search_titles(self, query, open_exact=False):
+        """Search, then browse the results until the user goes back."""
+        from .search import find_titles, relevance
+        found = await self._load_with_retry(f"Searching for {query}", find_titles, scraper, query)
+        if found is None:
+            return NavigationOutcome.BACK
+        if not found.results:
+            self.run_fzf(['Back to search'], title=escape(f'No titles match "{query}"'),
+                         subtitle='Check the spelling, or try fewer words')
+            return NavigationOutcome.BACK
+        if open_exact and found.exact:
+            exact = [item for item in found.results if relevance(item, query)[0] == 0]
+            if len(exact) == 1:
+                return await self.show_details_flow(exact[0])
+        return await self._browse_results(query, found)
 
-            def fmt_res(r):
-                type_emoji = "🎬" if r['type'] == 'movie' else "📺" if r['type'] == 'series' else "🎌"
-                type_color = "blue" if r['type'] == 'movie' else "magenta" if r['type'] == 'series' else "cyan"
-                clean_t = clean_show_title(r['title'])
+    @staticmethod
+    def _result_label(item):
+        if item.get('load_more'):
+            return "[dim]⤓ Load more results…[/]"
+        icon, color = {'movie': ('🎬', 'blue'), 'series': ('📺', 'magenta')}.get(item['type'], ('🎌', 'cyan'))
+        metadata = item.get('metadata') or {}
+        year = metadata.get('year')
+        year_text = f" ({escape(str(year))})" if year and str(year).lower() != 'n/a' else ""
+        rating = metadata.get('rating') or metadata.get('imdb_rating')
+        rating_text = f" [gold1]★{rating}[/]" if rating else ""
+        quality_text = ""
+        if metadata.get('quality'):
+            name = str(metadata['quality']).upper()
+            shade = 'red' if 'CAM' in name else 'cyan' if 'BLURAY' in name else 'green' if 'WEB' in name else 'white'
+            quality_text = f" [{shade}]· {escape(str(metadata['quality']))}[/]"
+        return (f"{icon} [{color}]{item['type'].title().ljust(8)}[/]│ "
+                f"{escape(clean_show_title(item['title']))}{year_text}{rating_text}{quality_text}")
 
-                year = r.get('metadata', {}).get('year')
-                year_str = f" ({year})" if year and str(year).lower() != 'n/a' else ""
-
-                rating = r.get('metadata', {}).get('rating') or r.get('metadata', {}).get('imdb_rating')
-                rating_str = f" [gold1]★{rating}[/]" if rating else ""
-
-                quality = r.get('metadata', {}).get('quality')
-                quality_str = ""
-                if quality:
-                    q_upper = quality.upper()
-                    if 'CAM' in q_upper:
-                        q_color = "red"
-                    elif 'BLURAY' in q_upper:
-                        q_color = "cyan"
-                    elif 'WEB' in q_upper:
-                        q_color = "green"
-                    else:
-                        q_color = "white"
-                    quality_str = f" [{q_color}][{quality}][/]"
-
-                return f"{type_emoji} [{type_color}]{r['type'].title().ljust(8)}[/]│ {clean_t}{year_str}{rating_str}{quality_str}"
-
-            results_count = len(results)
-            result_header = f"📊 {results_count} {'match' if results_count == 1 else 'matches'}"
-
-            selected_show = self.run_fzf_objects(
-                results,
-                fmt_res,
-                prompt="🎯 Select ❯ ",
-                title=f"🔍 Results for \"{query}\"",
-                header=result_header
+    async def _browse_results(self, query, found):
+        from .search import load_more
+        results, page, more, index = list(found.results), 1, found.more, 0
+        while True:
+            entries = results + ([{'load_more': True}] if more else [])
+            count = f"{len(results)} {'match' if len(results) == 1 else 'matches'}"
+            selected = self.run_fzf_objects(
+                entries, self._result_label, prompt="🎯 Select ❯ ",
+                title=escape(f'🔍 Results for "{query}"' if found.exact
+                             else f'🔍 No exact match for "{query}" · similar titles'),
+                header=f"{count} · Enter: open · Esc: back to search",
+                initial_index=index,
             )
-
-            if not selected_show:
+            if selected is None:
+                return NavigationOutcome.BACK
+            if selected.get('load_more'):
+                loaded = await self._load_with_retry("Loading more results", load_more, scraper, query, results, page)
+                if loaded is None:
+                    continue
+                fresh, page, more = loaded
+                index = len(results) if fresh else max(0, len(results) - 1)
+                results += fresh
                 continue
+            index = next(i for i, item in enumerate(entries) if item is selected)
+            if await self.show_details_flow(selected) == NavigationOutcome.SEARCH:
+                return NavigationOutcome.SEARCH
 
-            await self.show_details_flow(selected_show)
+    @staticmethod
+    def _fetch_details(show):
+        """Extra search pages list single episodes; open the show they belong to."""
+        url = show['url']
+        if show.get('type') in ('series', 'anime') and re.search(r'الحلقة|episode', unquote(url), re.I):
+            parent = scraper.get_episode_context({'url': url, 'show_title': clean_show_title(show.get('title', ''))})
+            url = (parent or {}).get('show_url') or url
+        return scraper.get_show_details(url)
 
     async def show_details_flow(self, show):
-        CONSOLE.clear()
-        theme = self.theme
-
-        self.log("🔄", "Loading details...")
-
-        with Progress(
-            SpinnerColumn("arc"),
-            TextColumn("[progress.description]{task.description}"),
-            console=CONSOLE,
-            transient=True
-        ) as progress:
-            progress.add_task(f"[{theme['primary']}]Fetching info...", total=None)
-            details = await asyncio.to_thread(scraper.get_show_details, show['url'])
-
+        details = await self._load_with_retry(
+            "Loading title", self._fetch_details, show,
+            empty_message="This title's page could not be loaded. Check your connection, then retry.")
         if not details:
-            self.log("✗", "Failed to load details", theme['error'])
-            await asyncio.sleep(2)
             return NavigationOutcome.BACK
 
         self.current_show_url = details.get('url') or show.get('url')

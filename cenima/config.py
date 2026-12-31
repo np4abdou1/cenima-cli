@@ -31,6 +31,7 @@ COMPLETED_THRESHOLD = 0.85
 BASE_URL = "https://topcinema.film"
 
 MIRROR_DOMAINS = [
+    "https://topcineema.cc",
     "https://topcinemaa.tv",
     "https://topcinema.film",
     "https://topcinema.tv",
