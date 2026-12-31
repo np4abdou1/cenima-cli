@@ -84,6 +84,7 @@ class NavigationOutcome(str, Enum):
     SEARCH = "search"
     EPISODES = "episodes"
     NEXT = "next"
+    REPLAY = "replay"
 
 
 class PlaybackOutcome(str, Enum):

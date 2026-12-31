@@ -72,7 +72,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_select_and_play_prompts_for_server_on_episode():
+def test_choose_server_plays_the_picked_server():
     import asyncio
     from unittest.mock import Mock, patch
     from cenima.cli import CinemaCLI, PlaybackOutcome
@@ -100,7 +100,8 @@ def test_select_and_play_prompts_for_server_on_episode():
         cli.play_video = Mock(return_value=PlaybackOutcome.FINISHED)
         checker_cls.return_value.probe_all.side_effect = fake_probe_all
         outcome = asyncio.run(
-            cli.select_and_play(servers, "Test Show · Episode 1", is_episode=True, season_num=1, ep_num="1")
+            cli.select_and_play(servers, "Test Show · Episode 1", is_episode=True, season_num=1, ep_num="1",
+                                choose_server=True)
         )
 
     assert outcome == PlaybackOutcome.FINISHED

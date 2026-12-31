@@ -220,6 +220,12 @@ async def terminate_tree(process):
         await asyncio.sleep(0)
 
 
+def frame_quality(stream):
+    """Name the quality from the frame; widescreen films are shorter than their label (1920x800 is 1080p)."""
+    lines = max(int(stream.get('height') or 0), int(stream.get('width') or 0) * 9 / 16)
+    return f'{min((2160, 1440, 1080, 720, 480, 360, 240), key=lambda height: abs(height - lines))}p'
+
+
 async def validate_media(path, expected_size=0, expected_duration=0, expected_hash=None):
     path = Path(path)
     size = path.stat().st_size
@@ -245,7 +251,7 @@ async def validate_media(path, expected_size=0, expected_duration=0, expected_ha
         checksum = await asyncio.to_thread(file_sha256, path)
         if expected_hash and checksum != expected_hash:
             raise IntegrityError('Media checksum changed; the completed output is damaged or modified.')
-        return {'sha256': checksum, 'duration': duration, 'streams': sorted({s['codec_type'] for s in streams})}
+        return {'sha256': checksum, 'duration': duration, 'quality': frame_quality(video[0]), 'streams': sorted({s['codec_type'] for s in streams})}
     except asyncio.TimeoutError as exc:
         raise IntegrityError('Media verification timed out; output was not accepted.') from exc
     except (ValueError, KeyError, TypeError) as exc:

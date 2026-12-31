@@ -54,15 +54,14 @@ def available_download_qualities(quality_labels):
     qualities = set()
     for label in quality_labels:
         qualities.update(value + 'p' for value in
-                         re.findall(r'(?<!\d)(360|480|720|1080)p', str(label), re.I))
+                         re.findall(r'(?<!\d)(240|360|480|720|1080)p', str(label), re.I))
     return sorted(qualities, key=lambda value: int(value[:-1]), reverse=True)
 
 
 def order_servers(servers, quality):
-    """Try servers that list the preferred quality first; keep the site's order otherwise."""
-    if quality == 'best':
-        return list(servers)
-    return sorted(servers, key=lambda server: quality not in available_download_qualities([server.get('name')]))
+    """Closest quality first, never above the preference while a lower one exists; file hosts last."""
+    from .streams import rank_servers
+    return rank_servers(servers, quality)
 
 
 def download_stem(title, catalog_url):
@@ -108,7 +107,7 @@ class DownloadResult:
 
 
 async def download_stream(url, directory, title, catalog_url, on_progress=None, *, stall_timeout=90, manager='builtin',
-                          quality='best', speed='unlimited', recover_existing=False):
+                          quality='best', speed='unlimited', recover_existing=False, keep_partials=False):
     """Reject concurrent writers to the same catalog item, across processes."""
     directory = Path(directory).expanduser().resolve()
     lock_dir = partial_root(directory, title)
@@ -151,7 +150,7 @@ async def download_stream(url, directory, title, catalog_url, on_progress=None, 
             state['completed'] = completed
             temporary.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
             temporary.replace(owner)
-            if not result.skipped:
+            if not result.skipped and not keep_partials:
                 clean_partials(lock_dir)
             return result
         finally:
@@ -293,6 +292,7 @@ async def _download_stream(url, directory, title, catalog_url, on_progress=None,
             '720p': 'res:720',
             '480p': 'res:480',
             '360p': 'res:360',
+            '240p': 'res:240',
         }.get(quality)
         speed_bytes = {
             '2MB/s': '2M',
@@ -423,7 +423,8 @@ async def download_catalog_item(scraper, item, directory, title, on_progress=Non
                 return await download_stream(video, directory, title, item["url"], on_progress, manager=manager,
                                              quality=quality,
                                              speed=item.get('speed') or 'unlimited',
-                                             recover_existing=bool(item.get('recover_existing')))
+                                             recover_existing=bool(item.get('recover_existing')),
+                                             **({'keep_partials': True} if item.get('keep_partials') else {}))
             except LocalTransferError:
                 # Disk, tool and filename problems are the same for every server.
                 raise

@@ -1,16 +1,16 @@
 """Validated, redacted settings import/export."""
 
 import json
-import tempfile
 from pathlib import Path
-from urllib.parse import urlsplit
 
+from .preferences import PREFERENCES, check
 
 SCHEMA_VERSION = 1
 SENSITIVE_KEYS = ('token', 'password', 'secret', 'cookie', 'authorization', 'credential')
-SAFE_KEYS = ('theme', 'simple_mode', 'send_headers', 'referer', 'user_agent',
-             'fullscreen', 'hwdec', 'cache_pause', 'download_dir', 'download_quality',
-             'download_speed', 'download_concurrency', 'subtitle_language', 'notifications', 'subtitle_preference')
+# mpv options can load scripts, so a file from someone else must never set them.
+SAFE_KEYS = tuple(key for key in PREFERENCES if key != 'mpv_args')
+# Written by earlier releases, which never used them.
+RETIRED_KEYS = ('simple_mode', 'send_headers', 'referer', 'user_agent', 'cache_pause', 'subtitle_preference')
 
 
 def _redact(value):
@@ -42,23 +42,24 @@ def validate_settings_payload(payload):
     settings = payload.get('settings')
     if not isinstance(settings, dict):
         raise ValueError('Settings file has no valid settings object.')
-    unknown = set(settings) - set(SAFE_KEYS)
+    unknown = set(settings) - set(SAFE_KEYS) - set(RETIRED_KEYS)
     if unknown:
         raise ValueError('Settings file contains unsupported keys: ' + ', '.join(sorted(unknown)))
-    for key in ('download_dir', 'download_quality', 'download_speed',
-                'subtitle_language', 'subtitle_preference'):
-        if key in settings and not isinstance(settings[key], str):
-            raise ValueError(f'Setting {key} must be text.')
-    concurrency = settings.get('download_concurrency', 1)
-    if not isinstance(concurrency, int) or isinstance(concurrency, bool) or not 1 <= concurrency <= 3:
-        raise ValueError('Setting download_concurrency must be an integer from 1 to 3.')
-    for key in ('notifications', 'simple_mode', 'send_headers', 'fullscreen', 'hwdec', 'cache_pause'):
-        if key in settings and not isinstance(settings[key], bool):
-            raise ValueError(f'Setting {key} must be true or false.')
-    return settings
+    return {key: check(key, value) for key, value in settings.items() if key in SAFE_KEYS}
 
 
 def read_settings_import(path):
     path = Path(path).expanduser()
     payload = json.loads(path.read_text(encoding='utf-8'))
     return validate_settings_payload(payload)
+
+
+def apply_settings(config, settings):
+    """Set every value or none: a failed save restores what was there."""
+    previous = {key: getattr(config, key) for key in settings}
+    for key, value in settings.items():
+        setattr(config, key, value)
+    if not config.save():
+        for key, value in previous.items():
+            setattr(config, key, value)
+        raise OSError('Could not save the settings.')

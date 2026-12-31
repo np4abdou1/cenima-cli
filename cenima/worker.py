@@ -7,10 +7,11 @@ from .download import download_catalog_item, redact_reason
 
 class DownloadWorker:
     def __init__(self, store, scraper_factory, notifications_enabled=False, notify=None,
-                 max_concurrent=1):
+                 max_concurrent=1, keep_partials=False):
         self.store, self.scraper_factory = store, scraper_factory
         self.notifications_enabled = notifications_enabled
         self.notify = notify
+        self.keep_partials = keep_partials
         self.max_concurrent = max(1, min(3, int(max_concurrent)))
         self._batch = {'completed': 0, 'failed': 0}
         self.thread = None
@@ -147,14 +148,15 @@ class DownloadWorker:
                 {'url': job['catalog_url'], 'manager': job.get('manager') or 'builtin',
                  'quality': job.get('quality') or 'best',
                  'speed': job.get('speed') or 'unlimited',
-                 'recover_existing': bool(job.get('recover'))},
+                 'recover_existing': bool(job.get('recover')),
+                 'keep_partials': self.keep_partials},
                 job['directory'], job['download_title'], update,
             )
             if result.path is None:
                 self.store.status(job['id'], 'delegated')
                 self.store.progress(job['id'], 'Handed to IDM; completion is managed externally')
             else:
-                self.store.complete(job, result.path)
+                self.store.complete(job, result.path, (result.integrity or {}).get('quality'))
                 self.store.progress(job['id'], '100% · Already present' if result.skipped else '100% · Complete')
                 self._batch['completed'] += 1
         except asyncio.CancelledError:

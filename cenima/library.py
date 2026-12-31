@@ -293,14 +293,18 @@ class MediaStore:
                 "WHERE status IN ('failed','cancelled') AND (? IS NULL OR id=?)",
                 (time.time(), identity, identity)).rowcount
 
-    def complete(self, job, path):
+    def complete(self, job, path, quality=None):
+        """Record a verified file, with the quality it really has when that is known."""
         path = Path(path).resolve()
         directory = Path(job['directory']).resolve()
         if path.parent != directory or not path.is_file() or not path.stat().st_size:
             raise ValueError('Completed output must be a nonempty file inside the managed destination')
+        metadata = job['metadata']
+        if quality:
+            metadata = json.dumps({**json.loads(metadata), 'quality': quality}, ensure_ascii=False)
         with self.connect() as db:
             db.execute('INSERT OR REPLACE INTO media VALUES (?, ?, ?, ?, ?, ?)',
-                       (job['id'], job['metadata'], str(directory), str(path), path.stat().st_size, time.time()))
+                       (job['id'], metadata, str(directory), str(path), path.stat().st_size, time.time()))
             db.execute("UPDATE jobs SET status='completed', error='', recover=0, updated=? WHERE id=?",
                        (time.time(), job['id']))
 

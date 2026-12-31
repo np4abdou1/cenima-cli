@@ -59,7 +59,7 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
 
         self.cli.download_items.assert_awaited_once_with([episodes[1]], season)
         self.assertEqual(self.cli.run_fzf_objects.call_args_list[0].kwargs['shortcuts'],
-                         {'d': 'download', 'm': 'batch-download'})
+                         {'d': 'download', 'm': 'batch-download', 'ctrl-o': 'options'})
 
     async def test_episode_list_batch_shortcut_opens_episode_selector(self):
         episodes = [{'episode_number': '1', 'url': 'one'}]

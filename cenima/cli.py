@@ -33,13 +33,17 @@ from .search import RecentSearches
 from .picker import RichPicker, CustomPrompt, PickerAction
 from .accent import get_auto_theme
 from .health import ServerHealthChecker, LIVE, SLOW, OFFLINE
-from .processor import ServerProcessor
+from .streams import (
+    ResolvedStream, can_play, height_of, is_fresh, pick_height, quality_label, quality_options,
+    rank_servers, resolve_stream, server_heights, server_name, stream_referer,
+)
 from .config import (
     __version__, __author__, __license__,
-    CONFIG_DIR, CONFIG_FILE,
+    CONFIG_DIR, CONFIG_FILE, COMPLETED_THRESHOLD,
     ASCII_ART, GOODBYE_ART,
-    THEMES, DEFAULT_THEME
+    THEMES
 )
+from .preferences import PREFERENCES, SETTINGS_VERSION, check, default, load_values, player_args
 
 
 class _LazyScraper:
@@ -165,62 +169,26 @@ def get_github_stars(allow_network: bool = True) -> int:
 class Config:
 
     def __init__(self):
-        self.theme = DEFAULT_THEME
-        self.mpv_args: List[str] = []
-        self.simple_mode = True
-        self.send_headers = False
-        self.referer = ""
-        self.user_agent = ""
-        self.fullscreen = True
-        self.hwdec = False
-        self.cache_pause = False
-        self.download_dir = str(Path.home() / "Downloads" / "cenima-cli")
-        self.download_quality = "best"
-        self.download_speed = "unlimited"
-        self.download_concurrency = 1
-        self.subtitle_language = "ar"
-        self.notifications = False
-        self.user_name = ""
-        self.welcome_theme = "midnight"
-        self.welcome_motion = False
+        for key in PREFERENCES:
+            setattr(self, key, default(key))
         self.load()
 
     def load(self):
         try:
-            if CONFIG_FILE.exists():
-                try:
-                    data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict):
-                        raise ValueError("Config root is not an object")
-                except (json.JSONDecodeError, ValueError, OSError):
-                    backup = CONFIG_FILE.with_name(CONFIG_FILE.name + ".corrupt.bak")
-                    backup.write_bytes(CONFIG_FILE.read_bytes())
-                    data = {}
-                self.theme = data.get("theme", DEFAULT_THEME)
-                raw_args = data.get("mpv_args", [])
-                self.mpv_args = [str(a) for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
-                self.simple_mode = bool(data.get("simple_mode", True))
-                self.send_headers = bool(data.get("send_headers", False))
-                self.referer = data.get("referer", "")
-                self.user_agent = data.get("user_agent", "")
-                self.fullscreen = bool(data.get("fullscreen", True))
-                self.hwdec = bool(data.get("hwdec", False))
-                self.cache_pause = bool(data.get("cache_pause", False))
-                self.download_dir = data.get("download_dir") or self.download_dir
-                self.download_quality = data.get("download_quality") or "best"
-                self.download_speed = data.get("download_speed") or "unlimited"
-                concurrency = data.get("download_concurrency", 1)
-                self.download_concurrency = (concurrency if isinstance(concurrency, int)
-                                             and not isinstance(concurrency, bool)
-                                             and 1 <= concurrency <= 3 else 1)
-                language = data.get("subtitle_language", "ar")
-                self.subtitle_language = language if isinstance(language, str) else "ar"
-                self.notifications = bool(data.get("notifications", False))
-                self.user_name = str(data.get("user_name", "")).strip()
-                self.welcome_theme = data.get("welcome_theme", "midnight")
-                self.welcome_motion = bool(data.get("welcome_motion", False))
-        except Exception:
-            pass
+            if not CONFIG_FILE.exists():
+                return
+            try:
+                data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Config root is not an object")
+            except ValueError:
+                backup = CONFIG_FILE.with_name(CONFIG_FILE.name + ".corrupt.bak")
+                backup.write_bytes(CONFIG_FILE.read_bytes())
+                return
+            for key, value in load_values(data).items():
+                setattr(self, key, value)
+        except OSError as exc:
+            logger.warning("Could not read settings: %s", exc)
 
     def save(self):
         try:
@@ -242,26 +210,7 @@ class Config:
             return False
 
     def to_dict(self) -> Dict:
-        return {
-            "theme": self.theme,
-            "mpv_args": self.mpv_args,
-            "simple_mode": self.simple_mode,
-            "send_headers": self.send_headers,
-            "referer": self.referer,
-            "user_agent": self.user_agent,
-            "fullscreen": self.fullscreen,
-            "hwdec": self.hwdec,
-            "cache_pause": self.cache_pause,
-            "download_dir": self.download_dir,
-            "download_quality": self.download_quality,
-            "download_speed": self.download_speed,
-            "download_concurrency": self.download_concurrency,
-            "subtitle_language": self.subtitle_language,
-            "notifications": self.notifications,
-            "user_name": self.user_name,
-            "welcome_theme": self.welcome_theme,
-            "welcome_motion": self.welcome_motion,
-        }
+        return {"settings_version": SETTINGS_VERSION, **{key: getattr(self, key) for key in PREFERENCES}}
 
     def get_theme(self) -> Dict:
         if self.theme == "auto":
@@ -322,7 +271,8 @@ class CinemaCLI:
                 self.media_store, TopCinemaScraper,
                 notifications_enabled=bool(getattr(self.config, 'notifications', False)),
                 notify=notify,
-                max_concurrent=getattr(self.config, 'download_concurrency', 1))
+                max_concurrent=getattr(self.config, 'download_concurrency', 1),
+                keep_partials=not self._preference('clean_partials'))
         return self._download_worker
 
     def _sync_worker_preferences(self):
@@ -330,6 +280,7 @@ class CinemaCLI:
         if hasattr(self, '_download_worker'):
             self._download_worker.max_concurrent = self.config.download_concurrency
             self._download_worker.notifications_enabled = bool(self.config.notifications)
+            self._download_worker.keep_partials = not self._preference('clean_partials')
 
     def _download_notice(self):
         """One line about background work, or None. Never creates an empty queue file."""
@@ -681,12 +632,8 @@ class CinemaCLI:
             path = CustomPrompt(CONSOLE, self.theme).ask("Import settings path ❯ ")
             if path:
                 try:
-                    from .settings_io import read_settings_import
-                    settings = read_settings_import(path)
-                    for key, value in settings.items():
-                        setattr(self.config, key, value)
-                    if not self.config.save():
-                        raise OSError('Could not save imported settings.')
+                    from .settings_io import apply_settings, read_settings_import
+                    apply_settings(self.config, read_settings_import(path))
                     self._sync_worker_preferences()
                     self.run_fzf(['Back'], title='Settings imported', subtitle='Sensitive credentials are never imported.')
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -882,7 +829,8 @@ class CinemaCLI:
             }
             self.current_episodes, self.current_episode_index = [context], 0
             action = self.run_fzf(
-                ['Play', 'Download', 'Open show page', 'Back'],
+                ['Play', 'Play with another quality', 'Choose server', 'Download',
+                 'Download with another quality', 'Open show page', 'Back'],
                 title=media_title(
                     self.current_show_title,
                     context.get('season_number'),
@@ -890,11 +838,14 @@ class CinemaCLI:
                     context.get('season_part'),
                 ),
             )
-            if action == 0:
-                await self.play_episode(context, self.current_season['display_label'])
-            elif action == 1:
-                await self.download_items([context], self.current_season)
-            elif action == 2:
+            if action in (0, 1, 2):
+                await self._play_until_done(
+                    lambda **options: self.play_episode(context, self.current_season['display_label'], **options),
+                    **({}, {'pick_quality': True}, {'choose_server': True})[action])
+            elif action in (3, 4):
+                await self.download_items([context], self.current_season,
+                                          **({'pick_quality': True} if action == 4 else {}))
+            elif action == 5:
                 show_url = context.get('show_url')
                 if not show_url or canonical_content_url(show_url) == canonical_content_url(context['url']):
                     self.run_fzf(['Back'], title='Show page unavailable',
@@ -1054,17 +1005,17 @@ class CinemaCLI:
             {'url': catalog}, empty_message='Saved title has no available servers.',
         )
         if servers:
-            self._resume_direct = True
-            try:
-                await self.select_and_play(
+            async def play(**options):
+                return await self._play_with_retry(
                     servers, progress.show_title,
                     is_episode=progress.episode_number is not None,
                     season_num=progress.season_number,
                     ep_num=progress.episode_number,
                     ep_title=progress.episode_title,
+                    **options,
                 )
-            finally:
-                self._resume_direct = False
+            finished = progress.status == WatchStatus.COMPLETED
+            await self._play_until_done(play, start_at=0.0 if finished else progress.time_pos)
 
     @staticmethod
     def _library_entries(rows):
@@ -1237,8 +1188,8 @@ class CinemaCLI:
                          next((item for item in episodes[position + 1:] if item['available']), None))
             if result != PlaybackOutcome.FINISHED or following is None:
                 return row
-            if self.run_fzf([f"Play next · {escape(following['download_title'])}", 'Back to library'],
-                            title='Playback finished') != 0:
+            if not self._autoplay() and self.run_fzf([f"Play next · {escape(following['download_title'])}", 'Back to library'],
+                                                     title='Playback finished') != 0:
                 return row
             row = following
 
@@ -1704,55 +1655,105 @@ class CinemaCLI:
             return await self.handle_movie(details)
         return await self.handle_series(details)
 
+    def _preference(self, name):
+        """A valid saved preference, or its default when the value is missing or unusable."""
+        try:
+            return check(name, getattr(self.config, name, None))
+        except (AttributeError, ValueError):
+            return default(name)
+
     async def handle_movie(self, details):
-        watch_item = {
-            'title': details.get('title'),
-            'show_title': self.current_show_title,
-            'show_url': details.get('url') or getattr(self, 'current_show_url', None),
-            'url': details.get('url') or getattr(self, 'current_show_url', None),
-            'content_type': 'movie',
-        }
-        saved = getattr(self, 'watch_later', None) and self.watch_later.contains(watch_item)
-        action = self.run_fzf(
-            [
-                "Play",
-                "Download",
-                "Remove from Watch Later" if saved else "Add to Watch Later",
-                "Back",
-            ],
-            title=self.current_show_title,
-        )
-        if action in (None, 3):
-            return NavigationOutcome.BACK
-        if action == 1:
-            await self.download_items([details])
-            return NavigationOutcome.BACK
-        if action == 2:
-            if saved:
+        """The movie page stays open until the user goes back."""
+        url = details.get('url') or getattr(self, 'current_show_url', None)
+        title = self.current_show_title or clean_show_title(details.get('title', ''))
+        watch_item = {'title': details.get('title'), 'show_title': self.current_show_title,
+                      'show_url': url, 'url': url, 'content_type': 'movie'}
+
+        async def play(**options):
+            servers = details.get('servers') or await self._load_with_retry(
+                "Loading servers", scraper.fetch_episode_servers, details,
+                empty_message="No streaming servers available for this movie.")
+            if not servers:
+                return PlaybackOutcome.CANCELLED
+            return await self._play_with_retry(servers, title, **options)
+
+        index = 0
+        while True:
+            saved = getattr(self, 'watch_later', None) and self.watch_later.contains(watch_item)
+            action = self.run_fzf(
+                [
+                    f"Play · {quality_label(self._preference('stream_quality'))}",
+                    "Play with another quality",
+                    "Choose server",
+                    f"Download · {quality_label(self._preference('download_quality'))}",
+                    "Download with another quality",
+                    "Remove from Watch Later" if saved else "Add to Watch Later",
+                    "Back",
+                ],
+                title=escape(title), initial_index=index,
+            )
+            if action in (None, 6):
+                return NavigationOutcome.BACK
+            index = action
+            if action in (0, 1, 2):
+                await self._play_until_done(play, **({}, {'pick_quality': True}, {'choose_server': True})[action])
+            elif action == 3:
+                await self.download_items([details])
+            elif action == 4:
+                await self.download_items([details], pick_quality=True)
+            elif saved:
                 self.watch_later.remove(watch_item)
             else:
                 self.watch_later.add(watch_item)
-            return NavigationOutcome.BACK
 
-        servers = details.get('servers', [])
-        if not servers:
-            servers = await self._load_with_retry(
-                "Loading servers", scraper.fetch_episode_servers, details,
-                empty_message="No streaming servers available for this movie.",
-            )
-            if not servers:
-                return NavigationOutcome.BACK
-
+    async def _play_with_retry(self, servers, title, **options):
         while True:
             try:
-                result = await self.select_and_play(servers, self.current_show_title or clean_show_title(details.get('title', '')))
+                result = await self.select_and_play(servers, title, **options)
             except Exception as exc:
+                logger.warning("Playback failed", exc_info=True)
                 self.log("⚠", escape(f"Playback failed: {exc}"), self.theme["error"])
                 result = PlaybackOutcome.FAILED
             if result != PlaybackOutcome.FAILED:
-                return NavigationOutcome.BACK
-            if self.run_fzf(["Retry playback", "Back"], title="Playback unavailable") != 0:
-                return NavigationOutcome.BACK
+                return result
+            tried = getattr(self, '_failed_servers', [])
+            choice = self.run_fzf(["Try again", "Choose server", "Back"], title="Playback unavailable",
+                                  subtitle=f"Tried {', '.join(tried)}" if tried else None)
+            if choice not in (0, 1):
+                return PlaybackOutcome.CANCELLED
+            options = {**options, 'choose_server': choice == 1}
+
+    def _autoplay(self):
+        last = getattr(self, '_last_playback', None)
+        return bool(last and last['completed'] and self._preference('autoplay_next'))
+
+    def _stopped_early(self):
+        """Position of a video that was closed before its end, or None."""
+        last = getattr(self, '_last_playback', None)
+        return last['position'] if last and not last['completed'] and last['position'] > 10 else None
+
+    def _continue_options(self):
+        """Choices for a video closed before its end, as (label, playback options)."""
+        position = self._stopped_early()
+        if position is None:
+            return []
+        at, quality = format_seconds(position), self._last_playback.get('quality')
+        same = {'start_at': position, 'quality': quality}
+        return [(f"Continue from {at}", same),
+                (f"Change quality · continue from {at}", {**same, 'pick_quality': True}),
+                (f"Change server · continue from {at}", {**same, 'choose_server': True})]
+
+    async def _play_until_done(self, play, **options):
+        """Play one title, offering to continue it in another quality or on another server."""
+        while True:
+            result = await play(**options)
+            choices = self._continue_options() if result == PlaybackOutcome.FINISHED else []
+            if not choices:
+                return result
+            choice = self.run_fzf([label for label, _ in choices] + ["Done"], title="Playback stopped")
+            if choice is None or choice >= len(choices):
+                return result
+            options = choices[choice][1]
 
     def _episode_sort_key(self, episode):
         num = episode.get('episode_number') or episode.get('display_number')
@@ -1954,62 +1955,82 @@ class CinemaCLI:
                 lambda episode: self._format_episode_label(episode) + badge(episode),
                 prompt="🎬 Episode ❯ ",
                 title=escape(f"{self.current_show_title} — {season_label}"),
-                header=f"{len(episodes)} episodes · Enter: play · d: download · m: multi-select · Esc: back",
+                header=f"{len(episodes)} episodes · Enter: play · Ctrl+O: quality and more · d: download · "
+                       "m: multi-select · Esc: back",
                 initial_index=self.current_episode_index,
-                shortcuts={'d': 'download', 'm': 'batch-download'},
+                shortcuts={'d': 'download', 'm': 'batch-download', 'ctrl-o': 'options'},
             )
             if selected is None:
                 return NavigationOutcome.BACK
+            options = {}
             if isinstance(selected, PickerAction):
-                if selected.action == 'download' and selected.item is not None:
-                    await self.download_items([selected.item], selected_season)
-                elif selected.action == 'batch-download':
+                if selected.action == 'batch-download':
                     await self.download_episode_batch(episodes, selected_season)
-                continue
+                elif selected.action == 'download' and selected.item is not None:
+                    await self.download_items([selected.item], selected_season)
+                if selected.action != 'options' or selected.item is None:
+                    continue
+                selected = selected.item
+                options = await self._episode_options(selected, selected_season)
+                if options is None:
+                    self.current_episode_index = episodes.index(selected)
+                    continue
 
             self.current_episode_index = episodes.index(selected)
             while True:
                 episode = episodes[self.current_episode_index]
-                result = await self.play_episode(episode, season_label)
+                result = await self.play_episode(episode, season_label, **options)
                 if result != PlaybackOutcome.FINISHED:
                     break
                 outcome = await self.prompt_next_episode()
                 if outcome == NavigationOutcome.SEARCH:
                     return outcome
+                if outcome == NavigationOutcome.REPLAY:
+                    options = self._replay
+                    continue
                 if outcome != NavigationOutcome.NEXT:
                     break
+                # A quality chosen for this episode stays in use for the next one.
+                quality = (getattr(self, '_last_playback', None) or {}).get('quality')
+                options = {'quality': quality} if quality else {}
                 self.current_episode_index += 1
 
-    async def play_episode(self, episode, season_label):
+    async def _episode_options(self, episode, season):
+        """Actions for one episode; returns playback options, or None when nothing should play."""
+        number = self._normalize_episode_number(episode.get('episode_number') or episode.get('display_number'))
+        choice = self.run_fzf(
+            [
+                f"Play · {quality_label(self._preference('stream_quality'))}",
+                "Play with another quality",
+                "Choose server",
+                f"Download · {quality_label(self._preference('download_quality'))}",
+                "Download with another quality",
+                "Back",
+            ],
+            title=escape(f"{self.current_show_title} · Episode {number}"),
+        )
+        if choice in (3, 4):
+            await self.download_items([episode], season, **({'pick_quality': True} if choice == 4 else {}))
+        return {0: {}, 1: {'pick_quality': True}, 2: {'choose_server': True}}.get(choice)
+
+    async def play_episode(self, episode, season_label, **options):
         episode_num = self._normalize_episode_number(episode.get("episode_number") or episode.get("display_number"))
         episode_title = self._clean_episode_title(episode.get("title", ""), episode_num)
-        self.banner()
-        self._print_focus_panel(self.current_show_title, f"{season_label} · Episode {episode_num}")
-
         servers = await self._load_with_retry(
             "Loading servers", scraper.fetch_episode_servers, episode,
             empty_message="No streaming servers available for this episode.",
         )
         if not servers:
             return PlaybackOutcome.CANCELLED
-
-        while True:
-            try:
-                result = await self.select_and_play(
-                    servers,
-                    f"{season_label} · Episode {episode_num}",
-                    is_episode=True,
-                    season_num=self.current_season.get("season_number"),
-                    ep_num=episode_num,
-                    ep_title=episode_title,
-                )
-            except Exception as exc:
-                self.log("⚠", escape(f"Playback failed: {exc}"), self.theme["error"])
-                result = PlaybackOutcome.FAILED
-            if result != PlaybackOutcome.FAILED:
-                return result
-            if self.run_fzf(["Retry playback", "Back to Episodes"], title="Playback unavailable") != 0:
-                return PlaybackOutcome.CANCELLED
+        return await self._play_with_retry(
+            servers,
+            f"{season_label} · Episode {episode_num}",
+            is_episode=True,
+            season_num=self.current_season.get("season_number"),
+            ep_num=episode_num,
+            ep_title=episode_title,
+            **options,
+        )
 
     def _download_badges(self):
         """Mark catalog episodes that are already downloaded or waiting in the queue."""
@@ -2034,12 +2055,29 @@ class CinemaCLI:
         )
         if not chosen:
             return
-        await self.download_items([episodes[index] for index in chosen], season)
+        quality = quality_label(self._preference('download_quality'))
+        decision = 1 if self._preference('ask_download_quality') else self.run_fzf(
+            [f"Download · {quality}", "Choose another quality", "Back"],
+            title=f"{len(chosen)} {'episode' if len(chosen) == 1 else 'episodes'} selected")
+        if decision in (0, 1):
+            await self.download_items([episodes[index] for index in chosen], season,
+                                      **({'pick_quality': True} if decision == 1 else {}))
 
-    async def download_items(self, items, season=None):
-        await self._queue_download_entries([(item, season) for item in items])
+    async def download_items(self, items, season=None, pick_quality=False):
+        quality = None
+        if items and (pick_quality or self._preference('ask_download_quality')):
+            servers = await self._load_with_retry(
+                "Loading servers", scraper.fetch_episode_servers, items[0],
+                empty_message="No download servers are listed for this title.")
+            quality = servers and await self._choose_quality(
+                servers, "Download quality", self._preference('download_quality'),
+                note=f"Sizes are for the first of {len(items)} episodes. The nearest lower quality "
+                     "is used where this one is missing" if len(items) > 1 else None)
+            if not quality:
+                return
+        await self._queue_download_entries([(item, season) for item in items], quality)
 
-    async def _queue_download_entries(self, entries):
+    async def _queue_download_entries(self, entries, quality=None):
         from .download import check_download_tools, media_title
         from .managers import detected_managers
         if not entries:
@@ -2078,15 +2116,13 @@ class CinemaCLI:
                 'episode_title': item.get('title') if season else None,
                 'manager': manager,
             })
-        self._request_downloads(records)
+        self._request_downloads(records, quality)
 
-    def _request_downloads(self, records):
+    def _request_downloads(self, records, quality=None):
         """Queue records with current preferences and report what really happened."""
-        def preference(name, default):
-            value = getattr(self.config, name, None)
-            return value if isinstance(value, str) and value else default
-        directory = Path(preference('download_dir', str(Path.home() / 'Downloads' / 'cenima-cli'))).expanduser()
-        quality, speed = preference('download_quality', 'best'), preference('download_speed', 'unlimited')
+        directory = Path(self._preference('download_dir')).expanduser()
+        chosen, speed = quality, self._preference('download_speed')
+        quality = quality or self._preference('download_quality')
         totals = {'queued': 0, 'active': 0, 'available': 0}
         for record in records:
             _, outcome = self.media_store.request({**record, 'quality': quality, 'speed': speed}, directory)
@@ -2097,7 +2133,8 @@ class CinemaCLI:
             f"{totals['available']} already in your library" if totals['available'] else '',
         ) if text]
         if not totals['queued'] and not totals['active']:
-            self.run_fzf(['Back'], title='Already downloaded', subtitle=' · '.join(parts) + ' · /library')
+            self.run_fzf(['Back'], title='Already downloaded', subtitle=' · '.join(parts) + (
+                             ' · to replace it in another quality, delete the file there first' if chosen else ' · /library'))
             return
         self.download_worker.start()
         parts.append(self._worker_error(wait=True) or '/downloads shows live progress')
@@ -2121,194 +2158,150 @@ class CinemaCLI:
     async def run_download_queue(self, retry_failed=False):
         self.download_worker.start(retry_failed=retry_failed)
 
-    async def select_and_play(self, servers, title_context, is_episode=False, season_num=None, ep_num=None, ep_title=None):
-        theme = self.theme
+    async def _choose_quality(self, servers, title, current=None, note=None):
+        """Let the user pick from the qualities this title really has; None when cancelled."""
+        options = await self._load_with_retry(
+            "Checking available qualities", quality_options, servers, scraper.base_url,
+            empty_message="No server states a quality for this title. Use Play or Choose server instead.")
+        if not options:
+            return None
+        nearest = pick_height([option.height for option in options], height_of(current))
+        choice = self.run_fzf(
+            [escape(option.label) for option in options], title=title,
+            subtitle=note or f"{len(options)} available for this title",
+            initial_index=next(i for i, option in enumerate(options) if option.height == nearest),
+        )
+        return None if choice is None else options[choice].quality
 
-        if not servers:
-            self.log("✗", "No servers available", theme['error'])
-            await asyncio.sleep(1)
+    async def select_and_play(self, servers, title_context, is_episode=False, season_num=None, ep_num=None,
+                              ep_title=None, quality=None, pick_quality=False, choose_server=False, start_at=None):
+        """Play in the wanted quality, moving on to the next server when one fails."""
+        self._failed_servers = []
+        playable = [server for server in servers or [] if can_play(server)]
+        if not playable:
+            self.run_fzf(['Back'], title='Nothing to play',
+                         subtitle='This title only lists file hosts that cannot be streamed.')
             return PlaybackOutcome.CANCELLED
+        if pick_quality or (quality is None and self._preference('ask_stream_quality')):
+            quality = await self._choose_quality(playable, "Playback quality",
+                                                 quality or self._preference('stream_quality'))
+            if quality is None:
+                return PlaybackOutcome.CANCELLED
+        quality = quality or self._preference('stream_quality')
+        # Known links are only used right after a check; otherwise each server is resolved when its turn comes.
+        if choose_server or not self._preference('auto_server'):
+            server = await self._choose_server(playable, title_context, quality)
+            if server is None:
+                return PlaybackOutcome.CANCELLED
+            candidates = [server]
+        else:
+            candidates = rank_servers(playable, quality, self._preference('preferred_server'))
 
-        primary_color = theme.get('primary', 'cyan')
+        slow = []
+        for attempt, server in enumerate(candidates + [None]):
+            batch = [server] if server is not None else slow
+            for item in batch:
+                stream = item if isinstance(item, ResolvedStream) else await self._open_server(item, quality)
+                name = server_name(stream.server if stream else item)
+                if stream is None:
+                    self._failed_servers.append(name)
+                    self.log("⚠️", escape(f"{name} is not working"
+                                          + (", trying the next server" if attempt + 1 < len(candidates) else "")))
+                    continue
+                if stream.health == SLOW and server is not None and len(candidates) > 1:
+                    slow.append(stream)  # It may still play, so it comes after the healthy servers.
+                    continue
+                result = self._play_stream(stream, quality, title_context, start_at, season_num=season_num,
+                                           ep_num=ep_num, ep_title=ep_title,
+                                           content_type="series" if is_episode else "movie")
+                if result != PlaybackOutcome.FAILED:
+                    return result
+                self._failed_servers.append(name)
+                # Continue where the failed server stopped, without asking again.
+                position = self._stopped_early()
+                start_at = position if position is not None else getattr(self, '_last_start', start_at)
+        return PlaybackOutcome.FAILED
 
-        def is_vidtube_server(s):
-            url_str = str(s.get('embed_url') or '').lower()
-            name_str = str(s.get('name') or '').lower()
-            return any(k in url_str for k in ['vidtube', 'cdn-video', 'serv-stream']) or 'videotube' in name_str
+    async def _open_server(self, server, quality):
+        if is_fresh(server):
+            url = server['video_url']
+            height = getattr(url, 'height', None) or pick_height(server_heights(server), height_of(quality))
+            return ResolvedStream(url, LIVE, height, server)
+        with CONSOLE.status(Text(f"Opening {server_name(server)} …", style=self.theme.get("primary", "cyan"))):
+            return await asyncio.to_thread(resolve_stream, server, quality, scraper.base_url)
 
-        vidtube_server = next((s for s in servers if is_vidtube_server(s)), None)
-        if vidtube_server and not is_episode:
-            selected_server = vidtube_server
-            video_url = selected_server.get('video_url')
-            srv_url = selected_server.get('embed_url') or scraper.base_url
+    def _play_stream(self, stream, quality, title, start_at, **details):
+        actual = f"{stream.height}p" if stream.height else ''
+        message = ' · '.join(part for part in (actual, server_name(stream.server)) if part)
+        if actual and height_of(quality) and stream.height != height_of(quality):
+            message = f"{quality} is not available · playing {message}"
+        self._now_playing = message
+        result = self.play_video(
+            stream.url,
+            referer=stream_referer(stream.url, stream.server, scraper.base_url),
+            title=title,
+            start_at=start_at,
+            **details,
+        )
+        last = getattr(self, '_last_playback', None)
+        if last is not None:
+            last['quality'] = quality
+        return result
 
-            if not video_url:
-                with Progress(
-                    SpinnerColumn("star"),
-                    TextColumn("[progress.description]{task.description}"),
-                    console=CONSOLE,
-                    transient=True
-                ) as progress:
-                    progress.add_task(f"[{primary_color}]Resolving VidTube stream...", total=None)
-                    proc = ServerProcessor()
-                    video_url = await asyncio.to_thread(proc.extract, srv_url, scraper.base_url)
-
-            if video_url:
-                if hasattr(video_url, "referer") and video_url.referer:
-                    referer = video_url.referer
-                else:
-                    referer = "https://down.vidtube.one/"
-
-                self.log("▶️", f"Launching player with {selected_server.get('name')}...")
-                await asyncio.sleep(0.1)
-
-                return self.play_video(
-                    video_url,
-                    referer=referer,
-                    title=title_context,
-                    season_num=season_num,
-                    ep_num=ep_num,
-                    ep_title=ep_title,
-                    content_type="series" if is_episode else "movie"
-                )
-
-        checker = ServerHealthChecker(referer=scraper.base_url)
+    async def _choose_server(self, servers, title_context, quality):
+        """Check every server that can stream and let the user pick one."""
+        checker = ServerHealthChecker(referer=scraper.base_url, quality=quality)
         loop = asyncio.get_running_loop()
-
+        color = self.theme.get('primary', 'cyan')
         with Progress(
             SpinnerColumn("dots2"),
             TextColumn("[progress.description]{task.description}"),
             BarColumn(bar_width=25),
-            TextColumn(f"[bold {primary_color}]{{task.completed}}/{{task.total}}[/]"),
+            TextColumn(f"[bold {color}]{{task.completed}}/{{task.total}}[/]"),
             console=CONSOLE,
             transient=True
         ) as progress:
-            ptask = progress.add_task(f"[{primary_color}]Checking servers...", total=len(servers))
+            task = progress.add_task(f"[{color}]Checking servers...", total=len(servers))
 
             def advance():
-                loop.call_soon_threadsafe(progress.advance, ptask, 1)
+                loop.call_soon_threadsafe(progress.advance, task, 1)
 
             servers = await asyncio.to_thread(checker.probe_all, servers, 16, advance)
             await asyncio.sleep(0)
 
-        total_servers = len(servers)
-        live_count = sum(1 for s in servers if s.get("health") == LIVE)
-        slow_count = sum(1 for s in servers if s.get("health") == SLOW)
-
-        if total_servers == 1 and live_count == 1:
-            selected_server = servers[0]
-        else:
-            def fmt_server(s):
-                name = escape(str(s.get('name') or 'Server'))
-                health = s.get('health', OFFLINE)
-                if health == LIVE:
-                    return f"[green]🟢[/] [green]Online [/] {name}"
-                if health == SLOW:
-                    return f"[yellow]🟡[/] [yellow]Slow   [/] {name}"
-                return f"[red]🔴[/] [dim red]Offline[/] {name}"
-
-            summary = []
-            if live_count:
-                summary.append(f"🟢 {live_count}/{total_servers} online")
-            if slow_count:
-                summary.append(f"🟡 {slow_count} slow")
-            if not summary:
-                summary.append(f"⚠️  No server online ({total_servers} checked)")
-            subtitle = " · ".join(summary) + f" · {title_context}"
-
-            selected_server = self.run_fzf_objects(
-                servers,
-                fmt_server,
-                prompt="📡 Server ❯ ",
-                title="📡 Select Streaming Server",
-                subtitle=subtitle,
-                header=None
-            )
-        if not selected_server:
-            return PlaybackOutcome.CANCELLED
-
-        video_url = selected_server.get('video_url')
-        srv_url = selected_server.get('embed_url') or scraper.base_url
-
-        if not video_url:
-            name = selected_server.get('name', 'Server')
-            if selected_server.get('health') == OFFLINE:
-                self.log("⚠️", f"{name} was marked offline — retrying anyway...", f"bold {theme['error']}")
-            else:
-                self.log("🔄", f"Resolving {name}...")
-            with Progress(
-                SpinnerColumn("star"),
-                TextColumn("[progress.description]{task.description}"),
-                console=CONSOLE,
-                transient=True
-            ) as progress:
-                progress.add_task(f"[{primary_color}]Extracting stream...", total=None)
-                proc = ServerProcessor()
-                video_url = await asyncio.to_thread(proc.extract, srv_url, scraper.base_url)
-
-        if not video_url:
-            self.log("✗", f"Server offline: {selected_server.get('name')}", theme['error'])
-            await asyncio.sleep(2)
-            return PlaybackOutcome.FAILED
-
-        if hasattr(video_url, "referer") and video_url.referer:
-            referer = video_url.referer
-        elif any(k in str(video_url).lower() for k in ["cdn-video", "serv-stream", "vidtube"]):
-            referer = "https://down.vidtube.one/"
-        elif any(k in str(video_url).lower() for k in ["gamescdn", "updown"]):
-            referer = "https://updown.cam/"
-        elif "uqload" in str(video_url).lower():
-            referer = "https://uqload.net/"
-        else:
-            referer = srv_url
-
-        self.log("▶️", f"Launching player with {selected_server.get('name')}...")
-        await asyncio.sleep(0.3)
-
-        return self.play_video(
-            video_url,
-            referer=referer,
-            title=title_context,
-            season_num=season_num,
-            ep_num=ep_num,
-            ep_title=ep_title,
-            content_type="series" if is_episode else "movie"
+        states = {LIVE: '[green]🟢 Online [/]', SLOW: '[yellow]🟡 Slow   [/]', OFFLINE: '[red]🔴 Offline[/]'}
+        online = sum(1 for server in servers if server.get('health') == LIVE)
+        return self.run_fzf_objects(
+            servers,
+            lambda server: f"{states.get(server.get('health'), states[OFFLINE])} "
+                           f"{escape(str(server.get('name') or 'Server').lstrip('⚡ '))}",
+            prompt="📡 Server ❯ ",
+            title="📡 Select Streaming Server",
+            subtitle=escape(f"{online} of {len(servers)} online · {title_context}"),
         )
 
     async def prompt_next_episode(self):
         has_next = self.current_episode_index + 1 < len(self.current_episodes)
-        options = (["Play Next Episode"] if has_next else []) + ["Back to Episodes", "Back to Search"]
+        replays = self._continue_options()
+        if has_next and self._autoplay():
+            return NavigationOutcome.NEXT
+        options = ([label for label, _ in replays] + (["Play Next Episode"] if has_next else [])
+                   + ["Back to Episodes", "Back to Search"])
         choice = self.run_fzf(
             options,
-            title="Playback finished" if has_next else "End of season",
+            title="Playback stopped" if replays else "Playback finished" if has_next else "End of season",
             header="Esc: back to episodes",
         )
         if choice is None:
             return NavigationOutcome.EPISODES
+        if choice < len(replays):
+            self._replay = replays[choice][1]
+            return NavigationOutcome.REPLAY
         return {
             "Play Next Episode": NavigationOutcome.NEXT,
             "Back to Search": NavigationOutcome.SEARCH,
             "Back to Episodes": NavigationOutcome.EPISODES,
         }[options[choice]]
-
-    def _build_mpv_command(self, url, referer=None, title=None, sock=None):
-        cmd = ["mpv"]
-        if sock:
-            cmd.append(f"--input-ipc-server={sock}")
-        if title:
-            cmd.append(f"--title={title}")
-        req_referer = referer or getattr(url, "referer", None)
-        is_vidtube = any(k in str(url).lower() for k in ["cdn-video", "serv-stream", "vidtube"]) or \
-                     bool(req_referer and any(k in str(req_referer).lower() for k in ["vidtube", "cdn-video"]))
-        if is_vidtube:
-            if not req_referer or not any(k in str(req_referer).lower() for k in ["vidtube", "down.vidtube.one"]):
-                req_referer = "https://down.vidtube.one/"
-            cmd.append(f"--referrer={req_referer}")
-            cmd.append("--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        elif req_referer:
-            cmd.append(f"--referrer={req_referer}")
-        cmd.append(str(url))
-        return cmd
 
     def play_video(
         self,
@@ -2320,8 +2313,11 @@ class CinemaCLI:
         ep_title: Optional[str] = None,
         content_type: str = "movie",
         local_file: bool = False,
+        start_at: Optional[float] = None,
     ):
+        """Play one file or link. ``start_at`` skips the resume question."""
         theme = self.theme
+        self._last_playback = None
         season = (self.current_season or {}) if ep_num is not None else {}
         prog = self.history.get_progress(
             self.current_show_title,
@@ -2330,17 +2326,16 @@ class CinemaCLI:
             show_url=getattr(self, "current_show_url", None),
             season_part=season.get("season_part"),
         )
-        start_time = 0.0
+        start_time = start_at or 0.0
 
-        if prog and prog.time_pos > 10.0 and prog.status != WatchStatus.COMPLETED:
-            start_time = prog.time_pos if getattr(self, '_resume_direct', False) else 0.0
+        if start_at is None and prog and prog.time_pos > 10.0 and prog.status != WatchStatus.COMPLETED:
             pos_fmt = format_seconds(prog.time_pos)
             pct_int = int(prog.progress_pct)
             options = [
                 f"▶️  Resume from {pos_fmt} ({pct_int}%)",
                 "🔄  Start from beginning (00:00)"
             ]
-            choice = 0 if getattr(self, '_resume_direct', False) else self.run_fzf(
+            choice = self.run_fzf(
                 options,
                 prompt="▶️ Playback ❯ ",
                 title=f"▶️ Saved Progress: {pos_fmt}",
@@ -2351,8 +2346,13 @@ class CinemaCLI:
             if choice == 0:
                 start_time = prog.time_pos
 
+        self._last_start = start_time
+        playing, self._now_playing = getattr(self, '_now_playing', ''), ''
         self.banner()
-        self.log("🎬", f"Playing {title}...", f"bold {theme['primary']}")
+        self.log("🎬", escape(f"Playing {title}" + (f" · {playing}" if playing else "")), f"bold {theme['primary']}")
+        extra_args = player_args(self.config, local_file)
+        if playing:
+            extra_args.insert(0, f"--osd-playing-msg={playing}")
 
         rc, mpv_state = run_mpv_monitored(
             url=url,
@@ -2361,9 +2361,17 @@ class CinemaCLI:
             referer=referer,
             subtitle_language=getattr(self.config, "subtitle_language", "ar"),
             local_file=local_file,
+            extra_args=extra_args,
         )
 
-        if mpv_state and mpv_state.time_pos and mpv_state.time_pos > 5:
+        if mpv_state and mpv_state.time_pos:
+            length = mpv_state.duration or (prog.duration if prog else 0.0)
+            self._last_playback = {
+                'position': mpv_state.time_pos,
+                'completed': bool(length) and mpv_state.time_pos >= length * COMPLETED_THRESHOLD,
+            }
+
+        if mpv_state and mpv_state.time_pos and mpv_state.time_pos > 5 and self._preference('remember_history'):
             saved_prog = self.history.update_progress(
                 show_title=self.current_show_title or title,
                 season_number=season_num,
@@ -2416,14 +2424,9 @@ def main(argv=None):
         CONSOLE.print(f"Settings exported to {path}")
         return
     if args.import_settings:
-        from .settings_io import read_settings_import
+        from .settings_io import apply_settings, read_settings_import
         try:
-            settings = read_settings_import(args.import_settings)
-            config = Config()
-            for key, value in settings.items():
-                setattr(config, key, value)
-            if not config.save():
-                raise OSError("Could not save imported settings.")
+            apply_settings(Config(), read_settings_import(args.import_settings))
             CONSOLE.print("Settings imported")
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             parser.error(str(exc))
