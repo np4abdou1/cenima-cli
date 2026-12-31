@@ -136,8 +136,17 @@ cinema-cli
 
 `cenima-cli`, `cenima` and, from the repository, `python main.py` do the same.
 
+Start with a title, or continue where you stopped:
+
+```text
+cenima "dune"
+cenima --continue
+```
+
 | Option | Purpose |
 | --- | --- |
+| `<title>` | Search for a title at once |
+| `--continue` | Continue the latest title, or its next episode |
 | `--help` | List the options |
 | `--version` | Show the version |
 | `--doctor` | Check the environment |

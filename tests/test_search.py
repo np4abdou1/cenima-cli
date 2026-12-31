@@ -196,6 +196,43 @@ def test_network_error_on_a_title_offers_retry(app):
     assert app.run_fzf.call_args.args[0] == ['Retry', 'Back']
 
 
+@pytest.mark.parametrize('arguments, expected', [
+    (['dune'], 'dune'), (['the', 'big', 'bang'], 'the big bang'), (['--continue'], '/continue'), ([], '')])
+def test_a_title_or_continue_can_be_given_when_starting(arguments, expected):
+    started = []
+
+    class App:
+        async def search_flow(self):
+            started.append(self.first_query)
+    console = Console(file=io.StringIO(), force_terminal=True, legacy_windows=False)
+    with patch.object(cli_module, 'CONSOLE', console), patch.object(cli_module, 'CinemaCLI', App):
+        cli_module.main(arguments)
+    assert started == [expected]
+
+
+def test_a_title_together_with_continue_is_refused(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        cli_module.main(['dune', '--continue'])
+    assert stopped.value.code == 2 and 'either' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('first', ['dune', '/continue'])
+def test_the_first_query_runs_once_before_the_home_screen(app, first):
+    app.search_titles = AsyncMock()
+    app.handle_command = AsyncMock(return_value=True)
+    app.goodbye, app.check_site_address = Mock(), Mock()
+    app.first_query = first
+    prompt = Mock()
+    prompt.ask.side_effect = ['exit']
+    with patch.object(cli_module, 'CustomPrompt', return_value=prompt), pytest.raises(SystemExit):
+        asyncio.run(app.search_flow())
+    used, unused = ((app.handle_command, app.search_titles) if first.startswith('/')
+                    else (app.search_titles, app.handle_command))
+    used.assert_awaited_once_with(first)
+    unused.assert_not_awaited()
+    prompt.ask.assert_called_once()
+
+
 def test_mistyped_command_is_not_searched(app):
     app.search_titles = AsyncMock()
     app.handle_command = AsyncMock(return_value=False)

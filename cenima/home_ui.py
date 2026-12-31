@@ -132,6 +132,11 @@ class HomeScreens:
             self._address_checked = True
             threading.Thread(target=self.check_site_address, daemon=True).start()
         while True:
+            # Given on the command line; it runs once, then the home screen opens as usual.
+            query, self.first_query = getattr(self, 'first_query', ''), ''
+            if query:
+                await self._run_query(query)
+                continue
             self._find_next_episodes()
             unfinished = self._continue_lines() if cli.CONSOLE.height >= 24 else []
             self.banner(reserve=len(unfinished) + bool(unfinished) + 1)
@@ -147,10 +152,7 @@ class HomeScreens:
                 cli.CONSOLE.print(f"[dim]{notice}[/dim]", no_wrap=True, overflow='ellipsis')
             custom_prompt = cli.CustomPrompt(cli.CONSOLE, theme, blink=self._motion())
 
-            recent = RecentSearches()
-            remember = self._preference('remember_searches')
-            if not hasattr(self, 'search_history'):
-                self.search_history = recent.load() if remember else []
+            self._load_search_history()
             if self.search_history:
                 cli.CONSOLE.print("[dim]↑ recent searches[/dim]")
 
@@ -162,25 +164,28 @@ class HomeScreens:
             if not query:
                 continue
 
-            query = query.strip()
-            if not query:
-                continue
+            await self._run_query(query.strip())
 
-            if query.lower() in ('exit', 'quit', '/exit', '/quit'):
-                self.leave()
-                continue
-
-            if query.startswith('/'):
-                if not await self.handle_command(query):
-                    self._unknown_command(query)
-                continue
-
+    async def _run_query(self, query):
+        """What was typed on the search line: a command or a title."""
+        if not query:
+            return
+        if query.lower() in ('exit', 'quit', '/exit', '/quit'):
+            self.leave()
+        elif query.startswith('/'):
+            if not await self.handle_command(query):
+                self._unknown_command(query)
+        else:
+            self._load_search_history()
             self.search_history = [item for item in self.search_history
                                    if item.casefold() != query.casefold()] + [query]
-            if remember:
-                recent.add(query)
-
+            if self._preference('remember_searches'):
+                RecentSearches().add(query)
             await self.search_titles(query)
+
+    def _load_search_history(self):
+        if not hasattr(self, 'search_history'):
+            self.search_history = RecentSearches().load() if self._preference('remember_searches') else []
 
     def _unknown_command(self, query):
         known = [row[0] for row in MENU + OTHER_COMMANDS if row[0].startswith('/') and ' ' not in row[0]]

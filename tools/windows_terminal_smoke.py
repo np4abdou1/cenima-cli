@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_SCENARIOS = ('flow', 'settings', 'welcome', 'guide', 'setup')
+APP_SCENARIOS = ('flow', 'direct', 'settings', 'welcome', 'guide', 'setup')
 
 
 def child(mode):
@@ -115,7 +115,7 @@ def child(mode):
         if mode != 'setup':
             (directory / 'config.json').write_text('{}', encoding='utf-8')
         try:
-            cli.main([])
+            cli.main(['hijack'] if mode == 'direct' else [])
         except SystemExit as stopped:
             if stopped.code not in (0, None):
                 raise
@@ -205,7 +205,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python', default=sys.executable)
     parser.add_argument('--only', help='Run one scenario')
-    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'letters_typing', 'letters_key', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings', 'guide', 'setup'])
+    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'letters_typing', 'letters_key', 'multi', 'downloads', 'library', 'flow', 'direct', 'welcome', 'settings', 'guide', 'setup'])
     args = parser.parse_args()
     if args.child:
         child(args.child)
@@ -225,6 +225,7 @@ def main():
         'library': [('2/2', '\r'), ('episodes ready', 'o'), ('disk', '\x1b'),
                     ('episodes ready', '\x1b'), ('ready to play', '\x1b'), ('LIBRARY_EXITED', '')],
         'flow': [('Search', 'hija\r'), ('Hijack', '\x1b'), ('Search', 'exit\r')],
+        'direct': [('Hijack', '\x1b'), ('Search', 'exit\r'), ('FLOW_EXITED', '')],
         'settings': [('Search', '/settings\r'), ('Appearance', '\r'), ('Preferred', '\r'), ('240p', '\x1b[B\x1b[B\r'),
                      ('Preferred', '\x1b'), ('Appearance', '\x1b'), ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
         'guide': [('Search', '/menu\r'), ('Top rated', '\x1b'), ('Search', '/help\r'), ('recalls', '\x1b'),

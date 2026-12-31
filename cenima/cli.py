@@ -403,12 +403,18 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
 def main(argv=None):
     configure_utf8_terminal()
     parser = argparse.ArgumentParser(description="Browse, play and download movies, series and anime.")
+    parser.add_argument("title", nargs="*", help="Search for this title at once, for example: cenima dune")
+    parser.add_argument("--continue", dest="resume", action="store_true",
+                        help="Continue the latest title, or its next episode")
     parser.add_argument("--version", action="version", version=f"cenima-cli {__version__}")
     parser.add_argument("--doctor", action="store_true", help="Check the local environment and exit")
     parser.add_argument("--no-animation", action="store_true", help="Disable spinners and the blinking cursor")
     parser.add_argument("--export-settings", metavar="PATH", help="Export redacted settings as JSON")
     parser.add_argument("--import-settings", metavar="PATH", help="Import and validate settings JSON")
     args = parser.parse_args(argv)
+    title = " ".join(args.title).strip()
+    if args.resume and title:
+        parser.error("Use either a title or --continue")
     from .setup_tools import refresh_path
     refresh_path()
     if args.doctor:
@@ -437,6 +443,7 @@ def main(argv=None):
 
     with CONSOLE.screen():
         cli = CinemaCLI()
+        cli.first_query = "/continue" if args.resume else title
         cli.no_animation = bool(args.no_animation or os.environ.get('CINEMA_REDUCED_MOTION') == '1')
         try:
             while True:
