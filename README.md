@@ -11,7 +11,7 @@ resume progress, and Arabic-friendly terminal use.
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms">
 </p>
 
-Original author: [np4abdou1](https://github.com/np4abdou1)
+Original author: [np4abdou1](https://github.com/np4abdou1)<br>
 Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 
 ## Preview
