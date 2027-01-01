@@ -3,7 +3,8 @@
 **Browse movies, series, and anime, play with mpv + fzf, and download safely from your terminal.**
 
 An interactive Python CLI for catalog discovery, playback, managed downloads,
-resume progress, and Arabic-friendly terminal use.
+resume progress, and Arabic-friendly terminal use. Choose where films come from: TopCinema,
+Internet Archive, or the videos you already have.
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="License"></a>
@@ -24,8 +25,10 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 
 **Find something to watch**
 
+- Three providers to choose from with `/provider`: TopCinema, Internet Archive and your own video folders
 - Search movies, series and anime, with suggestions for misspelled titles
 - `/browse` for top rated, Netflix, Asian and anime lists, plus the latest additions
+- `/popular`, `/best`, `/decades` and `/surprise` to discover films on Internet Archive
 - Movie collections in release order
 - Rating, year, length, genres and cast above each title
 
@@ -35,7 +38,9 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 - Automatic change to the next server when one fails
 - Resume where you stopped, or start the next episode from the home screen
 - Mark episodes, seasons and movies as watched
-- Mark a show's intro once and later episodes skip it
+- Mark a show's intro once and later episodes skip it; anime intros can be found online
+- Subtitles in the language you choose, with Internet Archive and your own videos: found online without an
+  account or key, inside the file, or beside it
 
 **Download**
 
@@ -43,6 +48,7 @@ Collaborator: [Abdelilah Elgallati](https://github.com/AbdelilahElgallati)
 - Built-in yt-dlp engine, optional aria2c, and guarded IDM handoff
 - Direct/HLS proxy with headers and range-aware resume
 - FFprobe and disk-space completion safeguards
+- Subtitle files saved beside the video, for the providers that take subtitles
 - Offline library grouped by show, and Watch Later
 - Arabic and Unicode filename preservation
 
@@ -123,8 +129,8 @@ python3 -m venv .venv
 
 ### First start
 
-A short setup shows which programs are missing, then asks for your preferred quality
-and download folder. A program is only installed after you agree to the command shown
+A short setup shows which programs are missing, then asks for your provider, preferred
+quality and download folder, and for a subtitle language if the provider takes subtitles. A program is only installed after you agree to the command shown
 (`winget` on Windows, `brew` on macOS, `pip` for yt-dlp). On Linux the command to run is
 shown instead. `/setup` opens it again.
 
@@ -171,8 +177,15 @@ Type a title on the home screen, select a result, then choose a season or episod
 | Command | Shortcut | Purpose |
 | --- | --- | --- |
 | `/menu` | `/m` | Every action in one list |
-| `/browse` | `/b` | Top rated, Netflix, movies, series, Asian and anime |
+| `/provider` | `/p` | Choose where films and series come from |
+| `/browse` | `/b` | Lists of the provider you use: top rated, Netflix, series, anime and more |
 | `/collections` | | Movie series, such as all Jumanji films |
+| `/archive` | `/a` | Use Internet Archive and show its lists |
+| `/videos` | `/vi` | Use your own video files and show them |
+| `/popular` | | Internet Archive: what most people watch this month |
+| `/best` | | Internet Archive: films with the best ratings |
+| `/surprise` | | Internet Archive: a film that viewers liked, chosen at random |
+| `/decades` | | Internet Archive: films from the 1910s to the 1970s |
 | `/last-eps` | `/le` | Latest episode additions |
 | `/last-mv` | `/lm` | Latest movie additions |
 | `/continue` | `/c` | Continue the latest title, or its next episode |
@@ -182,7 +195,7 @@ Type a title on the home screen, select a result, then choose a season or episod
 | `/library` | `/l` | Play, re-download, or remove downloaded shows and movies |
 | `/downloads` | `/d` | Live progress, retry, cancel, clean up |
 | `/folder` | `/f` | Open the media folder |
-| `/settings` | `/s` | Streaming, player, subtitles, downloads, theme, privacy, backup |
+| `/settings` | `/s` | Provider, streaming, player, subtitles, downloads, theme, privacy, backup |
 | `/theme` | | Terminal theme |
 | `/export-settings` | `/x` | Export settings |
 | `/import-settings` | `/i` | Import settings |
@@ -240,6 +253,86 @@ starts at a different time in each episode, press `o`, open **Skip intro** and c
 **Only when I press F5**; `F5` then jumps ahead by the intro's length. Keys you have
 bound in mpv yourself are kept.
 
+Intros of anime can be skipped without marking them. The app asks once, when you open the first anime
+episode; later you can change it under **Streaming** in `/settings`. The times come from
+[AniSkip](https://api.aniskip.com/api-docs), where viewers share them, so new or little-known anime may have none
+yet. An intro you marked yourself always wins. If an anime is not recognised, press `o` on an episode, open
+**Skip intro** and choose **Wrong title or episode?**. Titles are matched with [Kitsu](https://kitsu.io) and
+[anime-lists](https://github.com/Fribb/anime-lists) (Open Database License).
+
+## Providers
+
+A provider is the place films and series come from. Choose one with `/provider`, or in `/settings`.
+Searches, lists, streams and downloads then use only that one, until you choose another.
+
+| Provider | What it has | Subtitles |
+| --- | --- | --- |
+| **TopCinema** (default) | Recent films and series | Arabic, in the picture. The app adds no others |
+| **Internet Archive** | Older films and series that are free to share | You choose: online, or those of the video |
+| **My videos** | Files you already have | You choose: inside the file, beside it, or online |
+
+`/last-eps`, `/last-mv` and `/collections` need lists that only TopCinema has, so they are hidden with the
+other two. In the same way, `/popular`, `/best`, `/surprise` and `/decades` appear only with Internet Archive.
+`/browse` shows what each provider has.
+
+History, Watch Later and the library keep everything you saved. A title from another provider shows its
+name, and still opens where it came from.
+
+## Internet Archive
+
+[Internet Archive](https://archive.org) has comedies, film noir,
+science fiction, silent films, cartoons and classic series. These videos have no Arabic text in the
+picture, so you can choose any subtitle language, or none. Playing, resuming, downloads, history
+and Watch Later work as for every other title. No account or key is needed.
+
+- **Not sure what to watch?** Try `/popular`, `/best`, `/surprise` or `/decades`.
+- It has mostly older films. Only items with a license that allows sharing are shown, and the title
+  page names the license and the source.
+- Some videos bring their own subtitles: open **Subtitles** and choose **Subtitles that came with
+  this video**. Those written by a computer are marked, because they have mistakes.
+- The service is slow. A list can take half a minute the first time.
+
+## My videos
+
+This provider plays films and series you already have on this computer or on a USB disk. Choose a folder once,
+for example `D:\Movies`. The app reads names such as `Dune.2021.1080p.mkv` and `Show.S01E02.mkv`, and
+groups episodes by show. Search, resume and history work as usual, and so do the
+next episode and Watch Later.
+
+- **Your files are only read.** The app never moves, renames or deletes anything in these folders.
+- **Subtitles** can come from inside the file, from a file beside it, or from the online search.
+- The app cannot see whether a video has Arabic text in the picture. If a folder's videos do, open
+  **My video folders** and say so; other subtitles are then shown above that text.
+- When a name has no year, the app may ask once which title it is before it searches for subtitles.
+- Files smaller than 1 MB, samples and trailers are not listed.
+
+## Subtitles
+
+These options appear with Internet Archive and My videos. TopCinema videos already have Arabic text in
+the picture, so the app shows them as they are.
+
+- **For every video:** choose a language under **Subtitles** in `/settings` and turn on **Find
+  subtitles online**, or answer the question in `/setup`. The video starts at once and the
+  subtitles appear a moment later.
+- **For one video:** open **Subtitles** on a film's page, or press `o` on an episode. You can pick
+  a language and release, use a file on your computer, or turn subtitles off. The next episodes
+  of a show keep the language you picked.
+- **For downloads:** once **Find subtitles online** is on, the app asks which languages to save
+  beside the video, for example `Title S01E01.en.srt`. They also work offline and in other
+  players. Choose **My subtitle languages** or **None** under **Downloads** in `/settings` to stop
+  the question. If a language is not found, the video is still downloaded and `/downloads` says so.
+- **For videos you already have:** in `/library`, press `o` on a video and open **Subtitles**, or
+  press `o` on a show and choose **Find subtitles for all episodes**.
+
+If the text comes too early or too late, press `z` or `Z` in the player; the delay is remembered
+for that video. When the app is not sure which title or episode a page is about, it asks once
+instead of guessing.
+
+Searching is off until you turn it on. It sends only the title's name and number to public
+services (Cinemeta, TVmaze, Wikidata and the OpenSubtitles service for Stremio). If that one does not
+answer, a second service with the same files is used. Adverts are removed from downloaded subtitles; the
+names of the translators stay.
+
 ## Downloads
 
 Press `d` for one episode or `m` for several. **Download with another quality** works
@@ -253,9 +346,9 @@ data** in `/downloads` clears fragments left by older versions after confirmatio
 ### Library
 
 `/library` groups episodes by show, shows the quality each finished file really has, and
-offers the next downloaded episode after playback. `o` opens options: show in folder,
-delete, remove, or download again. Files on a disconnected drive stay listed until the
-drive returns.
+offers the next downloaded episode after playback. `o` opens options: subtitles, show in
+folder, delete, remove, or download again. Subtitle files named like a video are moved and
+deleted with it. Files on a disconnected drive stay listed until the drive returns.
 
 ### How downloads work
 
@@ -286,6 +379,11 @@ Everything is stored in `~/.config/cenima-cli`:
 | `next_up.json` | Next episodes for the home screen |
 | `update.json` | The latest version seen |
 | `intros.json` | Marked intros |
+| `title_ids.json` | The IMDb number of each page |
+| `subtitle_choices.json` | Subtitles you picked, and their delay |
+| `folders.json` | The folders under My videos |
+| `archive/` | Answers of Internet Archive, removed after 60 unused days |
+| `subtitles/` | Downloaded subtitles and answers, removed after 60 unused days |
 | `media.sqlite3` | Download queue and library |
 | `logs/cenima.log` | Diagnostic log |
 
@@ -306,6 +404,16 @@ python -m pytest -q
 python -m build
 python -m twine check dist/*
 ```
+
+### Adding a provider
+
+1. Write a class in `cenima/providers/` based on `Provider` in `base.py`, which describes every operation.
+2. Say what it can do: its `features`, its `/browse` lists, and whether its videos have text in the picture.
+3. Add it to `PROVIDERS` in `cenima/providers/__init__.py`.
+4. Test it with the shared checks in `tests/provider_contract.py`, as `tests/test_archive.py` does.
+
+The screens, subtitles, downloads, history and library then work with it. A provider should need no account or
+key.
 
 Live provider checks are opt-in and are not part of the default unit suite.
 Keep `tests/` and useful `tools/` in source control. Generated caches, virtual
