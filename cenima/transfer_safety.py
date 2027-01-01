@@ -8,10 +8,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import time
 from urllib.error import HTTPError
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
-import uuid
 
 
 class DownloadError(RuntimeError):
@@ -50,54 +49,65 @@ def ffprobe_command():
     return command
 
 
+def _ranged_headers(local_url):
+    with urlopen(Request(local_url, headers={'Range': 'bytes=0-0'}), timeout=20) as response:
+        return response.headers
+
+
+def _read_playlist(url):
+    with urlopen(url, timeout=20) as playlist:
+        body = playlist.read(8 * 1024 * 1024 + 1)
+    if len(body) > 8 * 1024 * 1024:
+        raise DownloadError('HLS playlist is unexpectedly large.')
+    return body.decode('utf-8', errors='replace')
+
+
 def probe_source(local_url):
     """Read headers through the existing TLS proxy, without saving signed URLs."""
     try:
         try:
-            response = urlopen(Request(local_url, method='HEAD'), timeout=20)
+            with urlopen(Request(local_url, method='HEAD'), timeout=20) as response:
+                headers = response.headers
+            # Some servers describe HEAD requests as a page although GET is a video.
+            if 'text/html' in headers.get('Content-Type', '').lower():
+                headers = _ranged_headers(local_url)
         except HTTPError as exc:
             exc.close()
             if exc.code not in (403, 404, 405, 501):
                 raise
-            response = urlopen(Request(local_url, headers={'Range': 'bytes=0-0'}), timeout=20)
-        with response:
-            headers = response.headers
-            kind = 'hls' if 'mpegurl' in headers.get('Content-Type', '').lower() or local_url.split('?')[0].endswith('.m3u8') else 'direct'
-            size = int(headers.get('Content-Length', '0'))
-            if headers.get('Content-Range'):
-                size = int(headers['Content-Range'].rsplit('/', 1)[-1])
-            etag = headers.get('ETag', '')
-            etag = etag if etag and not etag.startswith('W/') else ''
-            modified = headers.get('Last-Modified', '')
-            try:
-                parsedate_to_datetime(modified)
-            except (ValueError, TypeError):
-                modified = ''
-        # Force playlist parsing before spawning yt-dlp. Variant playlists are
-        # also checked by the strict proxy when yt-dlp requests them.
+            headers = _ranged_headers(local_url)
+        content_type = headers.get('Content-Type', '').lower()
+        if 'text/html' in content_type:
+            raise DownloadError('The server returned a web page instead of a video.')
+        kind = 'hls' if 'mpegurl' in content_type or local_url.split('?')[0].endswith('.m3u8') else 'direct'
+        size = headers.get('Content-Length') or '0'
+        if headers.get('Content-Range'):
+            size = headers['Content-Range'].rsplit('/', 1)[-1]
+        size = int(size) if size.strip().isdigit() else 0
+        etag = headers.get('ETag', '')
+        etag = etag if etag and not etag.startswith('W/') else ''
+        modified = headers.get('Last-Modified', '')
+        try:
+            parsedate_to_datetime(modified)
+        except (ValueError, TypeError):
+            modified = ''
+        # Only finite playlists can complete. A master playlist lists qualities and
+        # never carries the end marker itself, so check one of its variants.
         if kind == 'hls':
-            with urlopen(local_url, timeout=20) as playlist:
-                body = playlist.read(8 * 1024 * 1024 + 1)
-            if len(body) > 8 * 1024 * 1024:
-                raise DownloadError('HLS playlist is unexpectedly large.')
-            text = body.decode('utf-8', errors='replace')
+            text = _read_playlist(local_url)
+            if '#EXT-X-STREAM-INF' in text:
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                start = next(i for i, line in enumerate(lines) if line.startswith('#EXT-X-STREAM-INF'))
+                variant = next((line for line in lines[start:] if not line.startswith('#')), None)
+                if variant is None:
+                    raise DownloadError('HLS playlist lists no playable quality.')
+                text = _read_playlist(urljoin(local_url, variant))
             if '#EXT-X-ENDLIST' not in text:
                 raise DownloadError('Live or unbounded HLS streams are not supported; only finite VOD playlists can be downloaded.')
         return {'kind': kind, 'size': size if kind == 'direct' else 0,
                 'etag': etag, 'last_modified': modified}
     except Exception as exc:
         raise DownloadError(f'Upstream preflight failed: {exc}') from exc
-
-
-def prepare_partial(root, source_id, entity):
-    trusted = (entity['kind'] == 'direct' and entity.get('size', 0) > 0)
-    # Validators partition partials even when the same URL begins serving a new
-    # representation. No validator (or HLS) means a fresh generation, not append.
-    generation = hashlib.sha256(json.dumps(entity, sort_keys=True).encode()).hexdigest()[:16] if trusted else uuid.uuid4().hex[:16]
-    path = Path(root) / source_id / generation
-    path.mkdir(parents=True, exist_ok=True)
-    (path / 'entity.json').write_text(json.dumps(entity), encoding='utf-8')
-    return path, trusted
 
 
 def file_sha256(path):
@@ -202,6 +212,18 @@ async def terminate_tree(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    # Close the output pipe while the loop still runs; otherwise Python prints
+    # "unclosed transport" warnings over the terminal on exit.
+    transport = getattr(process, '_transport', None)
+    if transport is not None:
+        transport.close()
+        await asyncio.sleep(0)
+
+
+def frame_quality(stream):
+    """Name the quality from the frame; widescreen films are shorter than their label (1920x800 is 1080p)."""
+    lines = max(int(stream.get('height') or 0), int(stream.get('width') or 0) * 9 / 16)
+    return f'{min((2160, 1440, 1080, 720, 480, 360, 240), key=lambda height: abs(height - lines))}p'
 
 
 async def validate_media(path, expected_size=0, expected_duration=0, expected_hash=None):
@@ -229,7 +251,7 @@ async def validate_media(path, expected_size=0, expected_duration=0, expected_ha
         checksum = await asyncio.to_thread(file_sha256, path)
         if expected_hash and checksum != expected_hash:
             raise IntegrityError('Media checksum changed; the completed output is damaged or modified.')
-        return {'sha256': checksum, 'duration': duration, 'streams': sorted({s['codec_type'] for s in streams})}
+        return {'sha256': checksum, 'duration': duration, 'quality': frame_quality(video[0]), 'streams': sorted({s['codec_type'] for s in streams})}
     except asyncio.TimeoutError as exc:
         raise IntegrityError('Media verification timed out; output was not accepted.') from exc
     except (ValueError, KeyError, TypeError) as exc:
@@ -237,29 +259,3 @@ async def validate_media(path, expected_size=0, expected_duration=0, expected_ha
     finally:
         guard.close()
         await terminate_tree(process)
-
-
-class TransferWatchdog:
-    def __init__(self, stall_timeout=90, remux_timeout=600, now=None):
-        self.phase = 'download'
-        self.stall_timeout, self.remux_timeout = stall_timeout, remux_timeout
-        self.updated = self.phase_started = time.monotonic() if now is None else now
-        self.bytes = 0
-
-    def bytes_progress(self, count, now=None):
-        if count > self.bytes:
-            self.bytes = count
-            self.updated = time.monotonic() if now is None else now
-
-    def processing(self, now=None):
-        if self.phase != 'processing':
-            self.phase = 'processing'
-            self.phase_started = time.monotonic() if now is None else now
-
-    def check(self, now=None):
-        now = time.monotonic() if now is None else now
-        if self.phase == 'processing':
-            if now - self.phase_started > self.remux_timeout:
-                raise DownloadError('Media remux/processing timed out; this is not a network stall.')
-        elif now - self.updated > self.stall_timeout:
-            raise DownloadError('Network transfer stalled without new bytes; partial files were retained.')

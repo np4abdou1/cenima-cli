@@ -137,7 +137,7 @@ class LatestNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.cli.show_details_flow.assert_awaited_once_with(movie)
 
     async def test_latest_episode_play_download_and_back_preserve_catalog_identity(self):
-        for action in (0, 1, 2, 3, None):
+        for action in (0, 1, 3, 4, 5, 6, None):
             self.cli._load_with_retry.side_effect = [[self.episode], self.episode]
             self.cli.run_fzf_objects.side_effect = [self.episode, None]
             self.cli.run_fzf.return_value = action
@@ -150,8 +150,13 @@ class LatestNavigationTests(unittest.IsolatedAsyncioTestCase):
             if action == 0:
                 self.cli.play_episode.assert_awaited_once_with(self.episode, 'Season 1')
             elif action == 1:
+                self.cli.play_episode.assert_awaited_once_with(self.episode, 'Season 1', pick_quality=True)
+            elif action == 3:
                 self.cli.download_items.assert_awaited_once_with([self.episode], self.cli.current_season)
-            elif action == 2:
+            elif action == 4:
+                self.cli.download_items.assert_awaited_once_with([self.episode], self.cli.current_season,
+                                                                 pick_quality=True)
+            elif action == 5:
                 self.cli.show_details_flow.assert_awaited_once_with({'title': 'Yaga',
                     'url': self.episode['show_url'], 'type': 'series'})
                 self.assertEqual(self.cli.run_fzf_objects.call_args.kwargs['initial_index'], 0)
@@ -164,7 +169,7 @@ class LatestNavigationTests(unittest.IsolatedAsyncioTestCase):
         context = dict(self.episode, show_url=self.episode['url'])
         self.cli._load_with_retry.side_effect = [[self.episode], context]
         self.cli.run_fzf_objects.side_effect = [self.episode, None]
-        self.cli.run_fzf.side_effect = [2, 0]
+        self.cli.run_fzf.side_effect = [5, 0]
         await self.cli.show_latest('episode')
         self.cli.show_details_flow.assert_not_awaited()
         self.assertEqual(self.cli.run_fzf.call_args.kwargs['title'], 'Show page unavailable')
@@ -172,7 +177,7 @@ class LatestNavigationTests(unittest.IsolatedAsyncioTestCase):
     async def test_show_page_back_to_search_outcome_leaves_latest_list(self):
         self.cli._load_with_retry.side_effect = [[self.episode], self.episode]
         self.cli.run_fzf_objects.return_value = self.episode
-        self.cli.run_fzf.return_value = 2
+        self.cli.run_fzf.return_value = 5
         self.cli.show_details_flow.return_value = NavigationOutcome.SEARCH
         await self.cli.show_latest('episode')
         self.cli.run_fzf_objects.assert_called_once()

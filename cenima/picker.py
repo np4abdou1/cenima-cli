@@ -139,16 +139,17 @@ class RichPicker:
         self, items: List[Any], format_func: Callable[[Any], str],
         title: str = "", subtitle: str = "", *, initial_index: int = 0,
         shortcuts=None, multi: bool = False, refresh_items=None, item_key=None,
-        header: Optional[Callable[[], str]] = None,
+        header: Optional[Callable[[], str]] = None, details: Optional[List[str]] = None,
     ) -> Any:
         if not items:
             return [] if multi else None
         items = list(items)
+        details = list(details or [])
         selected = max(0, min(initial_index, len(items) - 1))
         offset = 0
         filter_mode, filter_query = False, ""
         marked = set()
-        shortcuts = shortcuts or {}
+        shortcuts = dict(shortcuts or {})
         last_refresh = time.monotonic()
 
         def filtered():
@@ -167,6 +168,9 @@ class RichPicker:
                 table.add_row(*(cells + [Text("")] if scrolling else cells))
             elif subtitle:
                 cells = [Text(subtitle.replace("\n", " "), style="dim", no_wrap=True)]
+                table.add_row(*(cells + [Text("")] if scrolling else cells))
+            for line in details:
+                cells = [safe_renderable_text(line, False, self.theme["primary"])]
                 table.add_row(*(cells + [Text("")] if scrolling else cells))
             if header:
                 text = safe_renderable_text(header(), False, self.theme["primary"])
@@ -224,7 +228,7 @@ class RichPicker:
                 indices = filtered()
                 selected = max(0, min(selected, len(indices) - 1))
                 page_size = max(1, self.console.size.height -
-                                (5 if subtitle or filter_mode else 3) - bool(header))
+                                (5 if subtitle or filter_mode or filter_query else 3) - bool(header) - len(details))
                 offset = max(0, min(offset, max(0, len(indices) - page_size)))
                 if selected < offset:
                     offset = selected
@@ -254,7 +258,11 @@ class RichPicker:
                         index = indices[selected]
                         marked.symmetric_difference_update({index})
                     continue
+                if ch in ("\x1b[A", "\x1bOA", "\x1b[B", "\x1bOB"):
+                    filter_mode = False  # Keep the filter, but let letters act as shortcuts again.
                 if not filter_mode:
+                    if ch not in shortcuts and ch.lower() in shortcuts:
+                        ch = ch.lower()
                     if ch in shortcuts:
                         action = shortcuts[ch]
                         if multi and action == "toggle-all":
@@ -299,9 +307,10 @@ class RichPicker:
 class CustomPrompt:
     """Interactive single-line terminal prompt with non-blocking live cursor pulse."""
     
-    def __init__(self, console: Console, theme: dict):
+    def __init__(self, console: Console, theme: dict, blink: bool = True):
         self.console = console
         self.theme = theme
+        self.blink = blink
 
     def ask(self, prompt_text: str = "❯ ", history: List[str] = None, *, render_frame=None) -> str:
         input_str = ""
@@ -337,7 +346,7 @@ class CustomPrompt:
                 while True:
                     # Handle cursor blinking timer
                     now = time.time()
-                    if now - last_blink >= 0.4:
+                    if self.blink and now - last_blink >= 0.4:
                         cursor_state = not cursor_state
                         last_blink = now
                         live.update(render(cursor_state), refresh=True)

@@ -27,7 +27,8 @@ class FzfInputTests(unittest.TestCase):
             self.assertEqual(app.run_fzf(['first', 'second'], initial_index=1, shortcuts={'r': 0}), 0)
         command = launch.call_args.args[0]
         self.assertIn('--bind=load:pos(2)', command)
-        self.assertIn('--expect=r', command)
+        self.assertIn('--bind=r:print(r)+accept-non-empty', command)
+        self.assertIn('--bind=change:unbind(r,R,/)', command)
 
     def test_enter_with_expect_keeps_selected_index(self):
         app = object.__new__(CinemaCLI)

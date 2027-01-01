@@ -11,7 +11,7 @@ from urllib.parse import urlsplit, unquote
 from urllib.request import url2pathname
 
 from .download import partial_root
-from .models import canonical_content_url
+from .models import canonical_content_url, catalog_owner, owns_catalog_item
 
 
 def media_folder(value):
@@ -42,6 +42,15 @@ def open_media_folder(directory):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def show_in_folder(path):
+    """Open the file manager with the file selected where the platform supports it."""
+    path = Path(path)
+    if os.name == 'nt':
+        subprocess.Popen(f'explorer /select,"{path}"')
+    else:
+        open_media_folder(path.parent)
+
+
 def sys_platform():
     import sys
     return sys.platform
@@ -57,6 +66,47 @@ def same_file_bytes(one, two):
                 value.update(chunk)
         return value.digest()
     return digest(one) == digest(two)
+
+
+def verified_details(directory, title):
+    try:
+        owner = partial_root(directory, title) / 'owner.json'
+        return json.loads(owner.read_text(encoding='utf-8')).get('completed') or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def leftover_files(store, directory):
+    """Transfer fragments of finished titles; never recovered copies or unfinished work."""
+    root = Path(directory) / '.partial'
+    # The same folder can be written differently, for example through a link or a short Windows name.
+    unfinished = {partial_root(job['directory'], job['download_title']).resolve() for job in store.jobs()
+                  if job['status'] not in ('completed', 'delegated')}
+    found = []
+    for title in (root.iterdir() if root.is_dir() else ()):
+        try:
+            finished = json.loads((title / 'owner.json').read_text(encoding='utf-8')).get('completed')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if finished and title.resolve() not in unfinished:
+            found.extend(path for path in title.rglob('*') if path.is_file()
+                         and path.name not in ('owner.json', 'download.lock')
+                         and 'recovered' not in path.relative_to(title).parts)
+    return found
+
+
+def remove_leftovers(paths):
+    """Return the bytes freed; files still in use are skipped."""
+    freed = 0
+    for path in paths:
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            freed += size
+            path.parent.rmdir()
+        except OSError:
+            continue
+    return freed
 
 
 def rename_managed_title(store, identity, show_title):
@@ -80,8 +130,9 @@ def rename_managed_title(store, identity, show_title):
     root = partial_root(source.parent, metadata['download_title'])
     root.mkdir(parents=True, exist_ok=True)
     owner = root / 'owner.json'
-    catalog_id = hashlib.sha256(canonical_content_url(metadata['catalog_url']).encode()).hexdigest()
-    if owner.exists() and json.loads(owner.read_text(encoding='utf-8'))['identity'] != catalog_id:
+    catalog_id = catalog_owner(metadata['catalog_url'])
+    if owner.exists() and not owns_catalog_item(
+            json.loads(owner.read_text(encoding='utf-8'))['identity'], metadata['catalog_url']):
         raise FileExistsError('A different catalog item owns this name')
     if source != destination:
         source.rename(destination)
@@ -148,18 +199,30 @@ def consolidate(store, directory, imports=()):
             root = partial_root(target, metadata['download_title'])
             root.mkdir(parents=True, exist_ok=True)
             owner = root / 'owner.json'
-            identity = hashlib.sha256(canonical_content_url(metadata['catalog_url']).encode()).hexdigest()
-            if owner.exists() and json.loads(owner.read_text(encoding='utf-8'))['identity'] != identity:
+            identity = catalog_owner(metadata['catalog_url'])
+            if owner.exists() and not owns_catalog_item(
+                    json.loads(owner.read_text(encoding='utf-8'))['identity'], metadata['catalog_url']):
                 raise FileExistsError('A different catalog item owns ' + record['filename'])
             temporary = owner.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'identity': identity, 'completed': {
-                'name': destination.name, 'bytes': destination.stat().st_size}}, ensure_ascii=False), encoding='utf-8')
+            completed = {'name': destination.name, 'bytes': destination.stat().st_size}
+            # Keep the checksum and duration recorded when the file was verified.
+            verified = verified_details(Path(record['path']).parent, metadata['download_title'])
+            if verified.get('name') == Path(record['path']).name and verified.get('bytes') == completed['bytes']:
+                completed = {**verified, **completed}
+            temporary.write_text(json.dumps({'identity': identity, 'completed': completed},
+                                            ensure_ascii=False), encoding='utf-8')
             temporary.replace(owner)
         with store.connect() as db:
+            # An entry whose file was not found here keeps its address: the old
+            # drive may only be unplugged, and it is ready again when it returns.
+            absent = {row['id'] for row in rows if not row['available']}
             for row in rows:
-                path = str(target / Path(row['path']).name)
-                db.execute('UPDATE media SET directory=?,path=? WHERE id=?', (str(target), path, row['id']))
-            db.execute('UPDATE jobs SET directory=?', (str(target),))
+                if row['id'] not in absent:
+                    path = str(target / Path(row['path']).name)
+                    db.execute('UPDATE media SET directory=?,path=? WHERE id=?', (str(target), path, row['id']))
+            for row in db.execute('SELECT id,status FROM jobs').fetchall():
+                if row['id'] not in absent or row['status'] != 'completed':
+                    db.execute('UPDATE jobs SET directory=? WHERE id=?', (str(target), row['id']))
             for record in imports:
                 metadata = record['metadata']
                 payload = json.dumps(metadata, ensure_ascii=False)

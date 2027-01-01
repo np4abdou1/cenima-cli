@@ -59,6 +59,7 @@ class ScraperFixtureTests(TestCase):
     def test_search_filters_types_and_ignores_malformed_cards(self):
         self.mock_post.side_effect = None
         self.mock_post.return_value = self.response('search.html')
+        self.mock_post.return_value.url = self.scraper._get_endpoint('search')
         results = self.scraper.search('Example', content_type='movie')
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]['metadata'], {

@@ -1,4 +1,5 @@
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
+import os
 from pathlib import Path
 
 
@@ -20,7 +21,8 @@ __author__ = "np4abdou1"
 __license__ = "GPL-3.0"
 
 # --- Directories & Persistence ---
-CONFIG_DIR = Path.home() / ".config" / "cenima-cli"
+# The override keeps tests and side-by-side installs away from real user state.
+CONFIG_DIR = Path(os.environ.get("CENIMA_CONFIG_DIR") or Path.home() / ".config" / "cenima-cli")
 CONFIG_FILE = CONFIG_DIR / "config.json"
 HISTORY_FILE = CONFIG_DIR / "history.json"
 COMPLETED_THRESHOLD = 0.85
@@ -29,6 +31,7 @@ COMPLETED_THRESHOLD = 0.85
 BASE_URL = "https://topcinema.film"
 
 MIRROR_DOMAINS = [
+    "https://topcineema.cc",
     "https://topcinemaa.tv",
     "https://topcinema.film",
     "https://topcinema.tv",

@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 from .config import CONFIG_DIR
-from .models import canonical_content_url, content_identity
+from .models import canonical_content_url, content_identity, upgraded_content_identity
 
 
 class WatchLaterStore:
@@ -21,7 +21,13 @@ class WatchLaterStore:
         with self._lock:
             try:
                 raw = json.loads(self.path.read_text(encoding='utf-8'))
-                self._items = raw if isinstance(raw, dict) else {}
+                raw = raw if isinstance(raw, dict) else {}
+                self._items = {
+                    (upgraded_content_identity(
+                        key, value.get('show_url') or value.get('url'), value.get('season_number'),
+                        value.get('episode_number'), value.get('season_part'),
+                        value.get('content_type') or 'movie') if isinstance(value, dict) else key): value
+                    for key, value in raw.items()}
             except (FileNotFoundError, json.JSONDecodeError, OSError):
                 if self.path.exists():
                     backup = self.path.with_name(self.path.name + '.corrupt.bak')

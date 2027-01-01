@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04  # Newer images no longer offer Python 3.9.
             python: '3.9'
           - os: ubuntu-latest
             python: '3.12'

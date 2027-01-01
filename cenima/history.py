@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .config import HISTORY_FILE, COMPLETED_THRESHOLD
-from .models import WatchProgress, WatchStatus, content_identity, canonical_content_url
+from .models import (WatchProgress, WatchStatus, content_identity, canonical_content_url,
+                     upgraded_content_identity)
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +83,10 @@ class HistoryManager:
                 try:
                     progress = WatchProgress(**value)
                     part = self._part(progress.season_part, progress.season_label)
-                    identity = progress.content_id or content_identity(
-                        progress.show_url, progress.season_number, progress.episode_number,
-                        part, progress.content_type)
+                    saved = (progress.show_url, progress.season_number, progress.episode_number,
+                             part, progress.content_type)
+                    identity = (upgraded_content_identity(progress.content_id, *saved)
+                                or content_identity(*saved))
                 except (ValueError, TypeError):
                     migrated[key] = value
                     continue
@@ -251,6 +253,31 @@ class HistoryManager:
             content_id=content_id,
         )
 
+    def set_watched(self, entries: List[dict], watched: bool = True) -> None:
+        """Mark titles or episodes, given as WatchProgress fields, in one step.
+
+        A saved position is kept in the entry. Unmarking forgets the entry.
+        """
+        now = time.time()
+        with self._transaction():
+            for index, entry in enumerate(entries):
+                key = self.make_key(
+                    entry["show_title"], entry.get("season_number"), entry.get("episode_number"),
+                    show_url=entry.get("show_url"), season_part=entry.get("season_part"),
+                    content_type=entry.get("content_type", "movie"))
+                if not watched:
+                    self._history.pop(key, None)
+                    continue
+                known = self._history.get(key)
+                self._history[key] = WatchProgress(**{
+                    **(known if isinstance(known, dict) else {}), **entry,
+                    "content_id": key if entry.get("show_url") else None,
+                    "status": WatchStatus.COMPLETED, "progress_pct": 100.0,
+                    # The last one given counts as the latest, so its next episode is suggested.
+                    "last_watched": now + index * 0.001,
+                }).model_dump(mode="json")
+            self._write_locked()
+
     def get_season_stats(self, show_title: str, season_number: int,
                          *, show_url=None, season_part=None) -> Tuple[int, List[str]]:
         """Return (watched_count, list_of_watched_episode_numbers) for a season."""
@@ -285,6 +312,15 @@ class HistoryManager:
             return []
         items.sort(key=lambda x: x.last_watched, reverse=True)
         return items[:limit]
+
+    def remove(self, progress: WatchProgress) -> None:
+        """Forget one entry. Every other entry is untouched."""
+        saved = progress.model_dump(mode="json")
+        fields = ("show_title", "show_url", "season_number", "season_part", "episode_number", "last_watched")
+        with self._transaction():
+            self._history = {key: data for key, data in self._history.items()
+                             if not isinstance(data, dict) or any(data.get(name) != saved.get(name) for name in fields)}
+            self._write_locked()
 
     def clear_history(self) -> None:
         with self._transaction():

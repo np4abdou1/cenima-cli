@@ -11,10 +11,13 @@ class StreamURL(str):
     referer: str = ""
     headers: dict = {}
 
-    def __new__(cls, content: str, referer: str = "", headers: dict = None):
+    height = None  # Quality that was actually selected, when the server states it.
+
+    def __new__(cls, content: str, referer: str = "", headers: dict = None, height: int = None):
         obj = super().__new__(cls, content)
         obj.referer = referer or ""
         obj.headers = headers or {}
+        obj.height = height
         return obj
 
 class ServerProcessor:
@@ -101,24 +104,27 @@ class ServerProcessor:
         except Exception:
             return None
 
-    def _handle_vidtube_pro(self, target_url, html, req_headers):
+    @staticmethod
+    def _quality_order(preferred):
+        """Best first, or the nearest quality not above the preference, then the next higher."""
+        offered = [('_x', 1080), ('_h', 720), ('_n', 480), ('_l', 240)]
+        match = re.fullmatch(r'(\d+)p', preferred or '')
+        if match:
+            wanted = int(match[1])
+            offered.sort(key=lambda entry: (entry[1] > wanted, abs(entry[1] - wanted)))
+        return offered
+
+    def _handle_vidtube_pro(self, target_url, html, req_headers, quality='best'):
         soup = BeautifulSoup(html, "html.parser")
         
-        priorities = [
-            ('_x', '1080p'),
-            ('_h', '720p'),
-            ('_n', '480p'),
-            ('_l', '240p')
-        ]
-        
-        next_path = None
+        next_path, height = None, None
         links = soup.find_all('a', href=True)
         
-        for suffix, label in priorities:
+        for suffix, offered in self._quality_order(quality):
             for link in links:
                 href = link['href']
                 if href.endswith(suffix):
-                    next_path = href
+                    next_path, height = href, offered
                     break
             if next_path:
                 break
@@ -161,16 +167,45 @@ class ServerProcessor:
 
         if btn and btn.get('href'):
             direct = urljoin(next_url, btn['href'])
-            return StreamURL(direct, referer=next_url or "https://down.vidtube.one/", headers=vid_headers)
+            return StreamURL(direct, referer=next_url or "https://down.vidtube.one/", headers=vid_headers, height=height)
         
         mp4_regex = r"[\"'](https?://[^\"']+\.mp4[^\"']*)[\"']"
         match = re.search(mp4_regex, html2)
         if match:
             direct = urljoin(next_url, match.group(1))
-            return StreamURL(direct, referer=next_url or "https://down.vidtube.one/", headers=vid_headers)
+            return StreamURL(direct, referer=next_url or "https://down.vidtube.one/", headers=vid_headers, height=height)
             
         self.last_error = 'The download page did not contain a direct media link.'
         return None
+
+    def _vidtube_pages(self, url):
+        """Download pages that list every quality of one VidTube file."""
+        code, hostname = self._extract_file_code(url), urlparse(url).hostname or ""
+        return [] if not code else [f"https://down.vidtube.one/d/{code}.html",
+                                    f"https://{hostname}/d/{code}.html",
+                                    f"https://{hostname}/d/{code}"]
+
+    def list_qualities(self, url: str, referer: str = None) -> list:
+        """[(height, size text)] offered by a VidTube page, best first; empty when it cannot be read."""
+        headers = {**self.headers, **({"Referer": referer} if referer else {})}
+        heights = dict(self._quality_order('best'))
+        for page in dict.fromkeys(self._vidtube_pages(url or "")):
+            try:
+                response = self.session.get(page, headers=headers, timeout=8)
+            except Exception as exc:
+                logger.debug("Quality list failed for %s: %s", page, exc)
+                continue
+            if response.status_code != 200:
+                continue
+            found = {}
+            for link in BeautifulSoup(response.text, "html.parser").find_all('a', href=True):
+                height = heights.get(link['href'][-2:])
+                if height and height not in found:
+                    size = re.search(r'(\d+(?:\.\d+)?)\s*([KMG]B)', link.get_text(' ', strip=True), re.I)
+                    found[height] = f'{size[1]} {size[2].upper()}' if size else ''
+            if found:
+                return sorted(found.items(), reverse=True)
+        return []
 
     def extract_xfilesharing(self, url: str, referer: str = None) -> str:
         """Fast browserless 2/3-step extractor for UpDown, Mdiaload, BowFile, Ddownload, 1CloudFile, etc."""
@@ -249,7 +284,7 @@ class ServerProcessor:
             self.last_error = f'{type(exc).__name__}: {exc}'
             return None
 
-    def extract(self, url: str, referer: str = None) -> str:
+    def extract(self, url: str, referer: str = None, quality: str = 'best') -> str:
         """Universal entrypoint: detects server type and routes to optimal extractor."""
         if not url:
             return None
@@ -295,18 +330,13 @@ class ServerProcessor:
 
         # VidTube servers
         if any(h in hostname for h in ['vidtube', 'serv-stream', 'cdn-video']):
-            file_code = self._extract_file_code(url)
-            if file_code:
-                download_urls = [
-                    f"https://down.vidtube.one/d/{file_code}.html",
-                    f"https://{hostname}/d/{file_code}.html",
-                    f"https://{hostname}/d/{file_code}"
-                ]
+            download_urls = self._vidtube_pages(url)
+            if download_urls:
                 for dl_url in download_urls:
                     try:
                         dl_resp = self.session.get(dl_url, headers=headers, timeout=10)
                         if dl_resp.status_code == 200:
-                            direct_url = self._handle_vidtube_pro(dl_url, dl_resp.text, headers)
+                            direct_url = self._handle_vidtube_pro(dl_url, dl_resp.text, headers, quality)
                             if direct_url:
                                 return direct_url
                     except Exception as exc:
@@ -317,7 +347,7 @@ class ServerProcessor:
             try:
                 resp = self.session.get(url, headers=headers, timeout=10)
                 if resp.status_code == 200:
-                    pro_url = self._handle_vidtube_pro(url, resp.text, headers)
+                    pro_url = self._handle_vidtube_pro(url, resp.text, headers, quality)
                     if pro_url: return pro_url
                     return self._handle_vidtube_one(resp.text, referer=url)
             except Exception as exc:

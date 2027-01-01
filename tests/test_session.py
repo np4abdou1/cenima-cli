@@ -16,6 +16,8 @@ class SessionTests(unittest.TestCase):
             _download_worker = worker
             async def search_flow(self):
                 raise KeyboardInterrupt()
+            def confirm_exit(self):
+                return True
             def goodbye(self):
                 pass
         with patch('cenima.cli.CONSOLE', console), patch('cenima.cli.CinemaCLI', App):

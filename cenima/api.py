@@ -7,6 +7,7 @@ import socket
 from typing import List, Optional
 from urllib.parse import urlparse
 
+from .models import is_topcinema_host
 from .config import __version__
 from .history import HistoryManager
 from .models import (
@@ -52,7 +53,7 @@ def validate_external_url(url: str, require_topcinema: bool = False, resolve_dns
     if host == "localhost" or host.endswith((".local", ".internal")):
         raise ValueError("Private or local hostnames are not allowed")
 
-    if require_topcinema and "topcinema" not in host:
+    if require_topcinema and not is_topcinema_host(host):
         raise ValueError("URL must belong to a TopCinema domain")
 
     try:

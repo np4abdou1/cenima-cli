@@ -29,7 +29,7 @@ DEAD_HOST_MARKERS = (
     "bowfile", "1cloudfile", "nitroflare", "1fichier",
     "rapidgator", "ddownload", "mdiaload", "cloudfile",
     "salabox", "linkbox", "koramaup", "turbobit", "katfile",
-    "uploadrar", "usersdrive", "megaup", "hexupload",
+    "uploadrar", "usersdrive", "megaup", "hexupload", "frdl.io", "freedl",
 )
 
 PLAYABLE_STATUS = (200, 206)
@@ -37,11 +37,12 @@ GONE_STATUS = (404, 410)
 DEFAULT_TIMEOUT = 3.0
 PREFLIGHT_TIMEOUT = 2.5
 DEFAULT_TTL = 300.0  # seconds a cached verdict stays valid
+OFFLINE_TTL = 60.0  # a failed server may be back soon
 
 _RANK = {LIVE: 0, SLOW: 1, OFFLINE: 2}
 
-# embed_url -> (checked_at, verdict, stream)
-_CACHE: Dict[str, Tuple[float, str, Optional[str]]] = {}
+# (embed_url, quality) -> (checked_at, verdict, stream)
+_CACHE: Dict[Tuple[str, str], Tuple[float, str, Optional[str]]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -51,33 +52,35 @@ def clear_cache() -> None:
         _CACHE.clear()
 
 
-def _cache_get(url: str, ttl: float) -> Optional[Tuple[str, Optional[str]]]:
-    if not url:
+def _cache_get(key: Tuple[str, str], ttl: float) -> Optional[Tuple[float, str, Optional[str]]]:
+    if not key[0]:
         return None
     with _CACHE_LOCK:
-        entry = _CACHE.get(url)
+        entry = _CACHE.get(key)
         if entry is None:
             return None
-        checked_at, verdict, stream = entry
-        if (time.time() - checked_at) > ttl:
-            _CACHE.pop(url, None)
+        checked_at, verdict, _ = entry
+        if (time.time() - checked_at) > (min(ttl, OFFLINE_TTL) if verdict == OFFLINE else ttl):
+            _CACHE.pop(key, None)
             return None
-        return verdict, stream
+        return entry
 
 
-def _cache_put(url: str, verdict: str, stream: Optional[str]) -> None:
-    if not url:
-        return
-    with _CACHE_LOCK:
-        _CACHE[url] = (time.time(), verdict, stream)
+def _cache_put(key: Tuple[str, str], verdict: str, stream: Optional[str]) -> float:
+    checked_at = time.time()
+    if key[0]:
+        with _CACHE_LOCK:
+            _CACHE[key] = (checked_at, verdict, stream)
+    return checked_at
 
 
 class ServerHealthChecker:
     """Probe embed servers concurrently and annotate them with ``health``."""
 
     def __init__(self, referer: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT,
-                 ttl: float = DEFAULT_TTL):
+                 ttl: float = DEFAULT_TTL, quality: str = 'best'):
         self.referer = referer
+        self.quality = quality
         self.timeout = timeout
         self.preflight_timeout = min(timeout, PREFLIGHT_TIMEOUT)
         self.ttl = ttl
@@ -90,6 +93,12 @@ class ServerHealthChecker:
         if proc is None:
             proc = self._local.proc = ServerProcessor()
         return proc
+
+    processor = _processor
+
+    def verify(self, stream: str, embed_url: str) -> str:
+        """Grade an already resolved link."""
+        return self._verify_stream(stream, embed_url, self._processor())
 
     def _reachable(self, url: str, proc: ServerProcessor) -> Optional[str]:
         """Cheap pre-flight so dead hosts fail fast (no full extraction).
@@ -155,7 +164,7 @@ class ServerHealthChecker:
 
         proc = self._processor()
         try:
-            stream = proc.extract(url, referer=self.referer)
+            stream = proc.extract(url, referer=self.referer, quality=self.quality)
         except Exception:
             return OFFLINE, None
         if not stream or not str(stream).startswith("http"):
@@ -166,12 +175,13 @@ class ServerHealthChecker:
     def probe(self, server: Dict[str, Any]) -> Dict[str, Any]:
         """Annotate one server dict with ``health``, ``is_live`` and ``video_url``."""
         url = server.get("embed_url") or ""
-        cached = _cache_get(url, self.ttl)
+        cached = _cache_get((url, self.quality), self.ttl)
         if cached is not None:
-            verdict, stream = cached
+            checked_at, verdict, stream = cached
         else:
             verdict, stream = self._probe(url)
-            _cache_put(url, verdict, stream)
+            checked_at = _cache_put((url, self.quality), verdict, stream)
+        server["checked_at"] = checked_at
 
         server["health"] = verdict
         server["is_live"] = verdict == LIVE

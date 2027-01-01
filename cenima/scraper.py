@@ -9,6 +9,7 @@ from typing import List, Dict, Optional, Any
 from urllib.parse import quote, urlparse, unquote, urljoin, parse_qsl, urlencode
 from bs4 import BeautifulSoup
 
+from .models import is_topcinema_host
 from .config import (
     BASE_URL, MIRROR_DOMAINS, DOMAIN_CACHE_FILE, CONFIG_DIR,
     HEADERS, AJAX_HEADERS,
@@ -16,6 +17,13 @@ from .config import (
 )
 
 logger = logging.getLogger(__name__)
+
+SEARCH_LIMIT = 30  # The title search never returns more cards than this.
+
+
+class SiteUnavailable(ConnectionError):
+    """No address of the site gave a usable answer."""
+
 
 
 def clean_text(text: str) -> str:
@@ -79,6 +87,12 @@ def clean_show_title(title: str) -> str:
 
     cleaned = re.sub(r'\s+', ' ', cleaned).strip(' .-_:')
     return cleaned
+
+def collection_name(title: str) -> str:
+    """'سلسلة افلام جومانجي Jumanji مترجمة' -> 'Jumanji'; terminals cannot draw the Arabic part well."""
+    text = re.sub(r"[\u0600-\u06ff]+", "\n", title or "")
+    names = [clean_text(part).strip(" -–:|") for part in text.split("\n")]
+    return max((name for name in names if re.search("[A-Za-z]", name)), key=len, default="") or clean_text(title)
 
 def parse_episode_number(ep_str: str) -> float:
     if not ep_str:
@@ -246,8 +260,10 @@ class TopCinemaScraper:
         body_lower = body.lower()
         if any(bad in body_lower for bad in ("sedoparking", "hugedomains", "domain is for sale")):
             return False
-        if "topcinema" in netloc:
-            return True
+        return is_topcinema_host(netloc) or TopCinemaScraper._has_site_content(body)
+
+    @staticmethod
+    def _has_site_content(body: str) -> bool:
         return any(sig in body for sig in ("movies2023", "TopCinema", "توب سينما", "Small--Box", "Ajaxat/"))
 
     def _handle_response_redirect(self, response):
@@ -256,7 +272,7 @@ class TopCinemaScraper:
             if response and getattr(response, "url", None):
                 parsed = urlparse(response.url)
                 if parsed.scheme in ("http", "https") and parsed.netloc:
-                    is_tc = "topcinema" in parsed.netloc.lower() or self._is_topcinema_response(response)
+                    is_tc = is_topcinema_host(parsed.netloc) or self._is_topcinema_response(response)
                     if is_tc:
                         resolved = f"{parsed.scheme}://{parsed.netloc}".rstrip('/')
                         if resolved != self.base_url:
@@ -270,8 +286,11 @@ class TopCinemaScraper:
         if not url:
             return url
         try:
+            if url.startswith("topcinema:/"):
+                # Mirror-independent form saved by Watch Later.
+                return self.base_url.rstrip("/") + url[len("topcinema:"):]
             parsed = urlparse(url)
-            if "topcinema" in parsed.netloc.lower():
+            if is_topcinema_host(parsed.netloc):
                 current_parsed = urlparse(self.base_url)
                 if current_parsed.scheme and current_parsed.netloc:
                     return url.replace(
@@ -294,7 +313,9 @@ class TopCinemaScraper:
                 if html_redir:
                     url = html_redir
                     continue
-                if self._is_topcinema_response(response):
+                # Parked mirrors keep the name but serve an empty page, so a
+                # candidate must show real site content before it is trusted.
+                if self._is_topcinema_response(response) and self._has_site_content(response.text or ""):
                     parsed = urlparse(final_url)
                     return f"{parsed.scheme}://{parsed.netloc}".rstrip('/')
                 return None
@@ -321,7 +342,19 @@ class TopCinemaScraper:
                     return self.base_url
             except Exception:
                 pass
+        self._find_address()
+        return self.base_url
 
+    def check_address(self, candidate: Optional[str] = None) -> Optional[str]:
+        """Confirm the address in use (or adopt a given one); None when nothing answers."""
+        found = self._probe_candidate(candidate or self.base_url)
+        if found:
+            self._set_active_domain(found)
+            self._save_domain_cache(found)
+            return found
+        return None if candidate else self._find_address()
+
+    def _find_address(self) -> Optional[str]:
         candidates = []
         for item in [self.base_url, BASE_URL, *MIRROR_DOMAINS]:
             norm = (item or "").rstrip('/')
@@ -337,7 +370,7 @@ class TopCinemaScraper:
                     self._set_active_domain(resolved)
                     self._save_domain_cache(resolved)
                     return resolved
-            return self.base_url
+            return None
 
         pool = ThreadPoolExecutor(max_workers=min(8, len(candidates)))
         try:
@@ -354,7 +387,7 @@ class TopCinemaScraper:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-        return self.base_url
+        return None
 
     def _request(self, method: str, url: str, allow_failover: bool = True, **kwargs):
         """Execute GET/POST with domain normalization, redirect following, and auto-failover."""
@@ -366,11 +399,22 @@ class TopCinemaScraper:
             fn = self.session.post if method.upper() == "POST" else self.session.get
             resp = fn(target_url, **req_kwargs)
             final_url = str(getattr(resp, "url", "") or target_url)
-            if getattr(resp, "status_code", 0) == 200 and method.upper() == "GET":
+            is_post = method.upper() == "POST"
+            if getattr(resp, "status_code", 0) == 200:
                 html_redir = self._extract_html_redirect(getattr(resp, "text", ""), final_url)
                 if html_redir:
-                    resp = self.session.get(html_redir, **req_kwargs)
+                    resp = self.session.get(html_redir, **({"timeout": req_kwargs["timeout"]} if is_post else req_kwargs))
+                    final_url = str(getattr(resp, "url", "") or html_redir)
             self._handle_response_redirect(resp)
+            if is_post and urlparse(final_url).netloc != urlparse(target_url).netloc:
+                # A moved site drops the form data and may answer with its homepage,
+                # so the same request is repeated at the new address.
+                moved = urlparse(self.base_url)
+                if moved.netloc != urlparse(target_url).netloc:
+                    resp = self.session.post(
+                        urlparse(target_url)._replace(scheme=moved.scheme, netloc=moved.netloc).geturl(),
+                        **self._readdress(req_kwargs, target_url))
+                    self._handle_response_redirect(resp)
             return resp
 
         fail_statuses = (403, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526)
@@ -390,20 +434,22 @@ class TopCinemaScraper:
             new_base = self._discover_domain(force=True)
             if new_base and new_base != old_base:
                 new_url = url.replace(old_base, new_base) if old_base in url else self._normalize_url_domain(url)
-                retry_kwargs = dict(kwargs)
-                if "headers" in retry_kwargs and isinstance(retry_kwargs["headers"], dict):
-                    h = dict(retry_kwargs["headers"])
-                    if "Referer" in h and old_base in h["Referer"]:
-                        h["Referer"] = h["Referer"].replace(old_base, new_base)
-                    if "Origin" in h and old_base in h["Origin"]:
-                        h["Origin"] = h["Origin"].replace(old_base, new_base)
-                    retry_kwargs["headers"] = h
-                return _send(new_url, retry_kwargs)
+                return _send(new_url, self._readdress(kwargs, old_base))
 
         if last_exc is not None:
             raise last_exc
         return response
     
+    def _readdress(self, kwargs: dict, old_url: str) -> dict:
+        """Point Referer and Origin at the current address."""
+        headers = kwargs.get("headers")
+        if not isinstance(headers, dict):
+            return dict(kwargs)
+        old = "{0.scheme}://{0.netloc}".format(urlparse(old_url))
+        return {**kwargs, "headers": {
+            key: value.replace(old, self.base_url) if key in ("Referer", "Origin") and isinstance(value, str) else value
+            for key, value in headers.items()}}
+
     def _get_endpoint(self, endpoint_type: str) -> str:
         base = self.base_url.rstrip('/')
         endpoints = {
@@ -414,64 +460,69 @@ class TopCinemaScraper:
         return endpoints.get(endpoint_type, "")
     
     def search(self, query: str, content_type: Optional[str] = None) -> List[Dict]:
-        results = []
-        seen_urls = set()
+        return self.search_page(query, content_type=content_type)["results"]
 
-        # Method 1: AJAX Searching.php endpoint
+    def search_page(self, query: str, page: int = 1, content_type: Optional[str] = None,
+                    quick: bool = False) -> Dict:
+        """One batch of results as {"results": [...], "more": bool}.
+
+        Page 1 is the site's own title search, limited to 30 titles. Later pages
+        come from its search listing, which mixes shows with single episodes.
+        ``quick`` skips the slower listing when the title search finds nothing.
+        """
+        errors = []
+        if page <= 1:
+            headers = {**AJAX_HEADERS, "Referer": self.base_url, "Origin": self.base_url}
+            cards = self._search_cards(errors, "/Searching.php", "POST", self._get_endpoint("search"),
+                                       data={"query": query, "search": query, "type": content_type or "all"},
+                                       headers=headers)
+            results = self._search_results(cards or [], content_type)
+            if results or (quick and cards is not None):
+                return {"results": results, "more": len(cards) >= SEARCH_LIMIT}
+        url = f"{self.base_url}/search/?query={quote(query)}"
+        if content_type:
+            url += f"&type={content_type}"
+        # The title search has no pages, so its follow-up starts with the listing's first page.
+        listing = max(1, page - 1)
+        if listing > 1:
+            url += f"&offset={listing}"
+        soup = self._search_soup(errors, "/search", "GET", url)
+        if soup is None:
+            if page <= 1 and len(errors) < 2:
+                return {"results": [], "more": False}
+            raise SiteUnavailable("The site did not answer the search. Check your connection, then retry.")
+        later = [int(number) for link in soup.select(".page-numbers[href], .page-numbers a[href]")
+                 for number in re.findall(r"offset=(\d+)", link["href"])]
+        return {"results": self._search_results(soup.select(".Small--Box"), content_type),
+                "more": any(number > listing for number in later)}
+
+    def _search_soup(self, errors, expected_path, method, url, **kwargs):
+        """The parsed answer, or None when the reply did not come from the search page."""
         try:
-            data = {"query": query, "search": query, "type": content_type or "all"}
-            ajax_headers = AJAX_HEADERS.copy()
-            ajax_headers["Referer"] = self.base_url
-            ajax_headers["Origin"] = self.base_url
-            
-            response = self._request(
-                "POST",
-                self._get_endpoint("search"),
-                data=data,
-                headers=ajax_headers,
-                timeout=REQUEST_TIMEOUT,
-                allow_redirects=True
-            )
-            self._handle_response_redirect(response)
-            
-            if response.status_code == 200:
-                soup = BeautifulSoup(response.text, "html.parser")
-                for item in soup.select(".Small--Box"):
-                    result = self._parse_search_result(item)
-                    if result and result["url"] not in seen_urls:
-                        if content_type and result.get("type") != content_type:
-                            continue
-                        seen_urls.add(result["url"])
-                        results.append(result)
+            response = self._request(method, url, **kwargs)
+            final_path = urlparse(str(getattr(response, "url", "") or url)).path
+            if response.status_code == 200 and expected_path in final_path:
+                return BeautifulSoup(response.text, "html.parser")
+            errors.append(f"HTTP {response.status_code} from {final_path or '/'}")
         except Exception as exc:
-            logger.debug("AJAX search failed for %r: %s", query, exc)
+            errors.append(str(exc))
+        logger.debug("Search request failed: %s", errors[-1])
+        return None
 
-        # Method 2: Fallback GET search page if AJAX returns no results
-        if not results:
-            try:
-                get_url = f"{self.base_url}/search/?query={quote(query)}"
-                if content_type:
-                    get_url += f"&type={content_type}"
-                
-                response = self._request(
-                    "GET",
-                    get_url,
-                    timeout=REQUEST_TIMEOUT,
-                    allow_redirects=True
-                )
-                self._handle_response_redirect(response)
-                if response.status_code == 200:
-                    soup = BeautifulSoup(response.text, "html.parser")
-                    for item in soup.select(".Small--Box"):
-                        result = self._parse_search_result(item)
-                        if result and result["url"] not in seen_urls:
-                            if content_type and result.get("type") != content_type:
-                                continue
-                            seen_urls.add(result["url"])
-                            results.append(result)
-            except Exception as exc:
-                logger.debug("Fallback GET search failed for %r: %s", query, exc)
+    def _search_cards(self, errors, expected_path, method, url, **kwargs):
+        soup = self._search_soup(errors, expected_path, method, url, **kwargs)
+        return None if soup is None else soup.select(".Small--Box")
 
+    def _search_results(self, cards, content_type=None) -> List[Dict]:
+        results, seen_urls = [], set()
+        for card in cards:
+            result = self._parse_search_result(card)
+            if not result or result["url"] in seen_urls:
+                continue
+            if content_type and result.get("type") != content_type:
+                continue
+            seen_urls.add(result["url"])
+            results.append(result)
         return self._deduplicate_search_results(results)
 
     def _deduplicate_search_results(self, results: List[Dict]) -> List[Dict]:
@@ -567,6 +618,56 @@ class TopCinemaScraper:
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
         query['key'] = 'episodes'
         return parts._replace(query=urlencode(query), fragment='').geturl()
+
+    def get_category(self, path: str) -> Dict:
+        """One page of a catalogue list as {"results": [...], "next": path or None}."""
+        listing, following = self._listing(path)
+        return {"results": self._search_results(listing.select(".Small--Box")), "next": following}
+
+    def get_collections(self, path: str) -> Dict:
+        """One page of movie series, such as every Jumanji film together."""
+        listing, following = self._listing(path)
+        results = []
+        for card in listing.select(".Small--Box"):
+            item = self._parse_search_result(card)
+            if item:
+                number = card.select_one(".Collection")
+                count = re.search(r"\d+", number.get_text()) if number else None
+                results.append({**item, "type": "collection", "title": collection_name(item["title"]),
+                                "count": int(count.group()) if count else None})
+        return {"results": results, "next": following}
+
+    def get_collection(self, url: str) -> List[Dict]:
+        """The movies of one collection, oldest first."""
+        response = self._request("GET", url)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        # A second group on the page only holds unrelated suggestions.
+        group = soup.select_one(".allseasonss") or soup.select_one(".Blocks--List")
+        if group is None:
+            raise ValueError("The collection layout was not recognized.")
+        movies = self._search_results(group.select(".Small--Box"))
+
+        def year(movie):
+            found = re.findall(r"\b(?:19|20)\d\d\b", movie["title"])
+            return int(found[-1]) if found else 9999
+        return sorted(movies, key=year)
+
+    def _listing(self, path: str):
+        """(cards container, path of the next page or None)."""
+        response = self._request("GET", self.base_url + quote(path, safe="/?=&%"))
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        listing = soup.select_one(".Posts--List")
+        if listing is None:
+            raise ValueError("The list layout was not recognized.")
+        page = re.search(r"/page/(\d+)", path)
+        wanted = str(int(page.group(1)) + 1 if page else 2)
+        link = next((a for a in soup.select(".page-numbers a[href], a.page-numbers[href]")
+                     if re.search(rf"/page/{wanted}(?:/|$)", urlparse(a["href"]).path)), None)
+        # Past its last page the site still links onward, to empty pages.
+        target = urlparse(link["href"]) if link and listing.select_one(".Small--Box") else None
+        return listing, unquote(target.path) + (f"?{target.query}" if target.query else "") if target else None
 
     def get_latest_movies(self) -> List[Dict]:
         return self._latest_added('movie')
@@ -880,23 +981,11 @@ class TopCinemaScraper:
         if synopsis_elem:
             metadata["synopsis"] = clean_text(synopsis_elem.get_text())
         
-        rating_elem = soup.find(string=re.compile("IMDb", re.IGNORECASE))
-        if rating_elem:
-            parent = rating_elem.find_parent()
-            if parent:
-                rating_text = clean_text(parent.get_text())
-                match = re.search(r'(\d+(?:\.\d+)?)', rating_text)
-                if match:
-                    metadata["imdb_rating"] = float(match.group(1))
-        
-        year_elem = soup.find(string=re.compile("سنة|year", re.IGNORECASE))
-        if year_elem:
-            parent = year_elem.find_parent()
-            if parent:
-                year_text = clean_text(parent.get_text())
-                match = re.search(r'(\d{4})', year_text)
-                if match:
-                    metadata["year"] = int(match.group(1))
+        # Only the title's own rating box; other "IMDb" texts belong to menus and other titles.
+        rating_elem = soup.select_one(".imdbR")
+        match = re.search(r'\d+(?:\.\d+)?', rating_elem.get_text(" ")) if rating_elem else None
+        if match and 0 < float(match.group()) <= 10:
+            metadata["imdb_rating"] = float(match.group())
         
         tax = soup.find('ul', class_='RightTaxContent')
         if tax:
@@ -913,7 +1002,7 @@ class TopCinemaScraper:
             for li in tax.find_all('li'):
                 key_el = li.find('span')
                 if key_el:
-                    raw_key = key_el.get_text(strip=True).replace(':', '')
+                    raw_key = clean_text(key_el.get_text().replace(':', ''))
                     key = key_mapping.get(raw_key)
                     
                     if key:
@@ -925,9 +1014,10 @@ class TopCinemaScraper:
                                 val_text = ", ".join(links)
                             else:
                                 val_text = links[0]
-                                metadata[key] = val_text
+                                # "1080p WEB-DL" and "720p WEB-DL" are separate links.
+                                metadata[key] = ", ".join(links) if key == "quality" else val_text
                         else:
-                            val_text = li.get_text(strip=True).replace(raw_key, '').replace(':', '').strip()
+                            val_text = clean_text(li.get_text(" ").replace(key_el.get_text(), ''))
                             metadata[key] = val_text
                         
                         if key == "release_year" and "year" not in metadata:
@@ -1209,6 +1299,7 @@ class TopCinemaScraper:
     def get_servers(self, content_id: str, referer: str, max_servers: int = 10) -> List[Dict]:
         servers = []
         seen_urls = set()
+        answered, failure = False, None
         
         referer = self._normalize_url_domain(referer)
         # Parse genuine direct download/streaming server links from the /download/ page (VideoTube, UpDown, etc.)
@@ -1223,6 +1314,7 @@ class TopCinemaScraper:
         for dl_url in dl_candidates:
             try:
                 resp_page = self._request("GET", dl_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+                answered = answered or resp_page.status_code == 200
                 if resp_page.status_code == 200:
                     soup_page = BeautifulSoup(resp_page.text, "html.parser")
                     download_anchors = soup_page.select("a.downloadsLink")
@@ -1238,20 +1330,23 @@ class TopCinemaScraper:
                             display_name = f"{server_label} ({quality_label})" if quality_label else server_label
                             
                             servers.append({
-                                "name": f"⚡ {display_name}",
+                                "name": f"{display_name}",
                                 "server_number": len(servers),
                                 "embed_url": href,
                                 "video_url": None  # Resolved lazily or during health check
                             })
                         break
-            except Exception:
-                pass
+                else:
+                    failure = f"HTTP {resp_page.status_code}"
+            except Exception as exc:
+                failure = exc
 
         # Fallback: scrape /watch/ AJAX server list if /download/ yielded no servers
         if not servers:
             watch_url = f"{clean_base}/watch/"
             try:
                 w_resp = self._request("GET", watch_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+                answered = answered or w_resp.status_code == 200
                 if w_resp.status_code == 200:
                     w_soup = BeautifulSoup(w_resp.text, "html.parser")
                     cid = content_id or self._extract_content_id(watch_url, w_soup)
@@ -1279,16 +1374,19 @@ class TopCinemaScraper:
                                 if iframe and iframe["src"] not in seen_urls:
                                     seen_urls.add(iframe["src"])
                                     servers.append({
-                                        "name": f"⚡ {srv_name}",
+                                        "name": f"{srv_name}",
                                         "server_number": len(servers),
                                         "embed_url": iframe["src"],
                                         "video_url": None,
                                     })
                         except Exception:
                             continue
-            except Exception:
-                pass
+            except Exception as exc:
+                failure = exc
         
+        if not servers and not answered and failure is not None:
+            # "No servers" would be wrong: the site never answered.
+            self.last_error = f"Failed to load servers: {failure}"
         return servers
     
     def _extract_content_id(self, url: str, soup: Optional[BeautifulSoup] = None) -> Optional[str]:

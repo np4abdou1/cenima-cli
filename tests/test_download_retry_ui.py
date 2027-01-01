@@ -29,7 +29,7 @@ class RetryUiTests(unittest.TestCase):
         with patch('cenima.cli.RichPicker') as picker:
             picker.return_value.pick.side_effect = [self.job, None]
             self.cli.show_live_downloads()
-        self.assertEqual(self.cli.run_fzf.call_args.args[0], ['Retry item', 'View error', 'Back'])
+        self.assertEqual(self.cli.run_fzf.call_args.args[0], ['Retry item', 'View error', 'Remove from this list', 'Back'])
         self.assertEqual(self.cli.run_fzf.call_args.kwargs['shortcuts'], {'r': 0})
         self.cli._download_worker.retry.assert_called_once_with('one')
 
@@ -54,7 +54,7 @@ class RetryUiTests(unittest.TestCase):
         with patch('cenima.cli.RichPicker') as picker:
             picker.return_value.pick.side_effect = [self.job, None]
             self.cli.show_live_downloads()
-        self.assertEqual(self.cli.run_fzf.call_args.args[0], ['Back'])
+        self.assertEqual(self.cli.run_fzf.call_args.args[0], ['Remove from this list', 'Back'])
         self.cli._download_worker.retry.assert_not_called()
 
     def test_live_downloads_supply_refresh_and_retry_to_picker(self):
@@ -62,7 +62,7 @@ class RetryUiTests(unittest.TestCase):
             picker.return_value.pick.return_value = None
             self.cli.show_live_downloads()
         arguments = picker.return_value.pick.call_args.kwargs
-        self.assertEqual(arguments['shortcuts'], {'r': 'retry'})
+        self.assertEqual(arguments['shortcuts'], {'r': 'retry', 'c': 'cancel', 'x': 'remove', 'q': 'back'})
         self.assertEqual(arguments['refresh_items'], self.cli._media_store.jobs)
 
     def test_narrow_download_row_keeps_status_and_percentage_visible(self):

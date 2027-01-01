@@ -247,7 +247,7 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cli._load_with_retry.call_args.args[2], {'url': progress.episode_url})
         self.assertEqual(cli.current_season['season_part'], 'Part 2')
         cli.select_and_play.assert_awaited_once()
-        self.assertFalse(cli._resume_direct)
+        self.assertEqual(cli.select_and_play.await_args.kwargs['start_at'], 120)
 
     async def test_library_playback_does_not_access_scraper(self):
         cli = object.__new__(CinemaCLI)
