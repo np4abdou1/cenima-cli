@@ -78,7 +78,8 @@ def verified_details(directory, title):
 
 def leftover_files(store, directory):
     """Transfer fragments of finished titles; never recovered copies or unfinished work."""
-    root = Path(directory).resolve() / '.partial'
+    requested = Path(directory) / '.partial'
+    root = requested.parent.resolve() / '.partial'
     if root.resolve() != root:
         return []
     # The same folder can be written differently, for example through a link or a short Windows name.
@@ -100,7 +101,8 @@ def leftover_files(store, directory):
                 for name in files:
                     path = parent / name
                     if name not in ('owner.json', 'download.lock') and not path.is_symlink() and path.is_file():
-                        found.append(path)
+                        # Compare canonical paths but preserve the caller's folder spelling.
+                        found.append(requested / path.relative_to(root))
     return found
 
 
