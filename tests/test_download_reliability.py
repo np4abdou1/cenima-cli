@@ -164,9 +164,9 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_processing_steps_are_not_treated_as_a_stall(self):
         import sys
-        code = "import time; print('[Merger] Merging', flush=True); time.sleep(1); raise SystemExit(3)"
+        code = "import time; print('[Merger] Merging', flush=True); time.sleep(4); raise SystemExit(3)"
         messages = []
         with patch('cenima.download.check_download_tools', return_value=[sys.executable, '-c', code]):
             with self.assertRaisesRegex(DownloadError, 'exited with code 3'):
-                await self.fetch('clip.mp4', 'merge', stall_timeout=0.6, on_progress=messages.append)
+                await self.fetch('clip.mp4', 'merge', stall_timeout=3, on_progress=messages.append)
         self.assertIn('100% · Processing video', messages)
