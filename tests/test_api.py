@@ -5,7 +5,7 @@ import cenima.api as api
 
 def test_validate_external_url_allows_public_topcinema():
     url = "https://topcinema.film/series/dark/"
-    assert api.validate_external_url(url, require_topcinema=True, resolve_dns=False) == url
+    assert api.validate_external_url(url, require_provider=True, resolve_dns=False) == url
 
 
 @pytest.mark.parametrize(
@@ -22,7 +22,7 @@ def test_validate_external_url_allows_public_topcinema():
 )
 def test_validate_external_url_blocks_ssrf_and_invalid(bad_url, require_tc):
     with pytest.raises(ValueError):
-        api.validate_external_url(bad_url, require_topcinema=require_tc, resolve_dns=False)
+        api.validate_external_url(bad_url, require_provider=require_tc, resolve_dns=False)
 
 
 def test_transform_search_result():

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from .config import DEFAULT_THEME, THEMES
+from .providers import DEFAULT, PROVIDERS
 from .streams import ACCEPTED_QUALITIES
 
 # Version 2 is the first whose player options really reach mpv. Values saved by
@@ -88,6 +89,7 @@ class Preference(NamedTuple):
 
 
 PREFERENCES = {
+    'provider': Preference(DEFAULT, _choice(*(provider.id for provider in PROVIDERS))),
     # Streaming
     'stream_quality': Preference('best', _choice(*ACCEPTED_QUALITIES)),
     'ask_stream_quality': Preference(False, _flag),
@@ -95,6 +97,8 @@ PREFERENCES = {
     'auto_server': Preference(True, _flag),
     'autoplay_next': Preference(False, _flag),
     'skip_intro': Preference(True, _flag),
+    'anime_intros': Preference(False, _flag),
+    'intros_asked': Preference(False, _flag),  # The question was shown once, whatever the answer was
     # Player
     'fullscreen': Preference(False, _flag),
     'hwdec': Preference(False, _flag),
@@ -104,11 +108,15 @@ PREFERENCES = {
     # Subtitles
     'subtitles': Preference(True, _flag),
     'subtitle_language': Preference('ar', _language),
+    'subtitle_second_language': Preference('', _language),
+    'online_subtitles': Preference(False, _flag),
+    'subtitles_asked': Preference(False, _flag),  # The question was shown once, whatever the answer was
     'subtitle_size': Preference('normal', _choice(*SUBTITLE_SCALE)),
     # Downloads
     'download_dir': Preference(str(Path.home() / 'Downloads' / 'cenima-cli'), _folder),
     'download_quality': Preference('best', _choice(*ACCEPTED_QUALITIES)),
     'ask_download_quality': Preference(False, _flag),
+    'download_subtitles': Preference('ask', _choice('ask', 'mine', 'no')),
     'download_speed': Preference('unlimited', _choice(*SPEEDS)),
     'download_concurrency': Preference(1, _whole(1, 3)),
     'clean_partials': Preference(True, _flag),
@@ -117,6 +125,7 @@ PREFERENCES = {
     'animations': Preference(True, _flag),
     'user_name': Preference('', _name),
     'notifications': Preference(False, _flag),
+    'check_updates': Preference(True, _flag),
     # Privacy
     'remember_history': Preference(True, _flag),
     'remember_searches': Preference(True, _flag),

@@ -6,6 +6,7 @@ Scenarios cover prompt input, fzf and built-in menus, batch selection, saved
 selection, retry shortcuts, live download refresh, and a fixture search flow.
 All state is temporary and there are no provider requests or real transfers.
 """
+import asyncio
 import argparse
 from contextlib import ExitStack
 import json
@@ -20,7 +21,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_SCENARIOS = ('flow', 'settings', 'welcome', 'guide', 'setup')
+APP_SCENARIOS = ('flow', 'direct', 'settings', 'welcome', 'guide', 'setup')
 
 
 def child(mode):
@@ -84,7 +85,7 @@ def child(mode):
                 path = folder / (title + '.mp4')
                 path.write_bytes(b'media')
                 app.media_store.complete(app.media_store.next_pending(), path)
-            app.show_library()
+            asyncio.run(app.show_library())
         print('LIBRARY_EXITED', flush=True)
         time.sleep(0.5)
         return
@@ -94,6 +95,10 @@ def child(mode):
 
         def check_address(self):
             return self.base_url
+
+        def provider(self, identity):
+            from cenima.providers import provider_class
+            return provider_class(identity)()
 
         def search_page(self, query, page=1, quick=False):
             return {'results': self.search(query), 'more': False}
@@ -111,11 +116,12 @@ def child(mode):
         stack.enter_context(patch.object(cli, 'CONFIG_FILE', directory / 'config.json'))
         stack.enter_context(patch.object(cli, 'HistoryManager', lambda: HistoryManager(directory / 'history.json')))
         stack.enter_context(patch.object(cli, 'get_github_stars', return_value=0))
+        stack.enter_context(patch('cenima.updates.UpdateChecker.check', return_value=False))
         stack.enter_context(patch.object(cli, 'scraper', FixtureCatalogue()))
         if mode != 'setup':
             (directory / 'config.json').write_text('{}', encoding='utf-8')
         try:
-            cli.main([])
+            cli.main(['hijack'] if mode == 'direct' else [])
         except SystemExit as stopped:
             if stopped.code not in (0, None):
                 raise
@@ -205,7 +211,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python', default=sys.executable)
     parser.add_argument('--only', help='Run one scenario')
-    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'letters_typing', 'letters_key', 'multi', 'downloads', 'library', 'flow', 'welcome', 'settings', 'guide', 'setup'])
+    parser.add_argument('--child', choices=['prompt', 'fzf', 'fallback', 'fzf_initial', 'fzf_retry', 'letters_typing', 'letters_key', 'multi', 'downloads', 'library', 'flow', 'direct', 'welcome', 'settings', 'guide', 'setup'])
     args = parser.parse_args()
     if args.child:
         child(args.child)
@@ -225,12 +231,15 @@ def main():
         'library': [('2/2', '\r'), ('episodes ready', 'o'), ('disk', '\x1b'),
                     ('episodes ready', '\x1b'), ('ready to play', '\x1b'), ('LIBRARY_EXITED', '')],
         'flow': [('Search', 'hija\r'), ('Hijack', '\x1b'), ('Search', 'exit\r')],
-        'settings': [('Search', '/settings\r'), ('Appearance', '\r'), ('Preferred', '\r'), ('240p', '\x1b[B\x1b[B\r'),
+        'direct': [('Hijack', '\x1b'), ('Search', 'exit\r'), ('FLOW_EXITED', '')],
+        'settings': [('Search', '/settings\r'), ('Appearance', '\x1b[B\r'), ('Preferred', '\r'), ('240p', '\x1b[B\x1b[B\r'),
                      ('Preferred', '\x1b'), ('Appearance', '\x1b'), ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
-        'guide': [('Search', '/menu\r'), ('Top rated', '\x1b'), ('Search', '/help\r'), ('recalls', '\x1b'),
+        'guide': [('Search', '/menu\r'), ('Lists of the provider', '\x1b'), ('Search', '/help\r'), ('run a command', '\x1b'),
                   ('Search', '/doctor\r'), ('Log file', '\x1b'), ('Search', '/browse\r'), ('Netflix', '\x1b'),
+                  ('Search', '/provider\r'), ('My videos', '\x1b'), ('Search', '/archive\r'), ('Not now', '\r'), ('Only what the video has', '\x1b'),
+                  ('Film noir', '\x1b'), ('Search Internet Archive', '/last-mv\r'), ('has no list', '\x1b'), ('Search Internet Archive', '/decades\r'), ('Films of the 1950s', '\x1b'),
                   ('Search', 'exit\r'), ('FLOW_EXITED', '')],
-        'setup': [('Three quick steps', '\r'), ('prefer', '720p\r'), ('downloads go', '\r'), ('ready', '\r'),
+        'setup': [('A few quick steps', '\r'), ('come from', '\r'), ('prefer', '720p\r'), ('downloads go', '\r'), ('ready', '\r'),
                   ('Search', 'exit\r'), ('SAVED_QUALITY=720p', '')],
         'welcome': [('Search', 'x' * 45), ('xxxxx', '\x1bexit\r'), ('FLOW_EXITED', '')],
     }

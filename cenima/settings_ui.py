@@ -6,15 +6,18 @@ from rich.markup import escape
 
 from .preferences import PREFERENCES, SERVERS, SPEEDS, check, default, parse_mpv_options
 from .streams import QUALITIES
+from .subtitles import MAIN, NAMES as LANGUAGE_NAMES
 
-LANGUAGES = {'ar': 'Arabic', 'en': 'English', 'fr': 'French', 'de': 'German', '': 'No preference'}
+LANGUAGES = {**{code: LANGUAGE_NAMES[code] for code in MAIN}, '': 'No preference'}
 NAMES = {
     'stream_quality': {'best': 'Best available'},
     'download_quality': {'best': 'Best available'},
     'preferred_server': {'auto': 'Automatic'},
     'download_speed': {'unlimited': 'Unlimited', '10MB/s': '10 MB/s', '5MB/s': '5 MB/s', '2MB/s': '2 MB/s'},
+    'download_subtitles': {'ask': 'Ask each time', 'mine': 'My subtitle languages', 'no': 'None'},
     'buffering': {'normal': 'Normal', 'large': 'Large (for slow connections)'},
     'subtitle_language': LANGUAGES,
+    'subtitle_second_language': {**LANGUAGES, '': 'None'},
     'subtitle_size': {'small': 'Small', 'normal': 'Normal', 'large': 'Large'},
     'download_concurrency': {1: '1 (recommended)'},
     'volume': {100: '100% (player default)'},
@@ -52,9 +55,10 @@ class SettingsScreens:
 
     def show_settings(self):
         sections = [
+            ('Provider', self._provider_rows, 'Searches, lists, streams and downloads use only this one'),
             ('Streaming', self._streaming_rows, None),
             ('Player', self._player_rows, 'Used the next time a video opens'),
-            ('Subtitles', self._subtitle_rows, 'Only for separate subtitle tracks. Many videos have the Arabic text in the picture, which cannot be changed'),
+            ('Subtitles', self._subtitle_rows, 'Used with the providers whose videos have no text in the picture'),
             ('Downloads', self._download_rows, 'Quality and speed apply to downloads you add from now on'),
             ('Appearance', self._appearance_rows, None),
             ('General', self._general_rows, None),
@@ -79,12 +83,13 @@ class SettingsScreens:
             return on if getattr(config, key) else off
         server = 'any server' if config.preferred_server == 'auto' else config.preferred_server + ' first'
         return [
+            self.source.name,
             f"{text('stream_quality')} · {server}" + either('autoplay_next', ' · autoplay', ''),
             f"{either('fullscreen', 'Full screen', 'Window')} · volume {config.volume}%",
-            either('subtitles', f"{text('subtitle_language')} · {text('subtitle_size').lower()} text", 'Hidden'),
+            f'Not used with {self.source.name}' if not self.source.extra_subtitles else either('subtitles', f"{text('subtitle_language')} · {text('subtitle_size').lower()} text", 'Hidden'),
             f"{text('download_quality')} · {config.download_dir}",
             f"{config.theme.title()} theme",
-            either('notifications', 'Notifications on', 'Notifications off') + ' · site address',
+            either('notifications', 'Notifications on', 'Notifications off'),
             f"History {either('remember_history', 'on', 'off')} · searches {either('remember_searches', 'on', 'off')}",
             'Export, import, reset',
         ]
@@ -105,6 +110,18 @@ class SettingsScreens:
             except (OSError, ValueError, RuntimeError) as exc:
                 self.run_fzf(['Back'], title=f'{entries[choice][0]} could not be changed', subtitle=escape(str(exc)))
 
+    def _provider_rows(self):
+        from . import cli
+        rows = [('Provider', self.source.name, self.choose_provider)]
+        if 'address' in self.source.features:
+            rows.append(('Site address', cli.scraper.base_url or 'Automatic', self._change_site_address))
+        if self.source.local:
+            rows.append(('My video folders', self.folder_summary(), self.manage_folders))
+        if self.source.extra_subtitles:
+            rows.append(('Subtitles', self._section_summaries()[3],
+                         lambda: self._settings_section('Subtitles', self._subtitle_rows, None)))
+        return rows
+
     def _streaming_rows(self):
         return [
             self._choice('Quality', 'stream_quality', list(QUALITIES),
@@ -114,7 +131,8 @@ class SettingsScreens:
                          'Used first when several servers offer the quality you want'),
             self._toggle('Change server automatically', 'auto_server'),
             self._toggle('Play the next episode automatically', 'autoplay_next'),
-            self._toggle('Skip intros you have marked', 'skip_intro'),
+            self._toggle('Skip intros', 'skip_intro'),
+            *([self._toggle('Find intros of anime online', 'anime_intros')] if self.source.anime else []),
         ]
 
     def _player_rows(self):
@@ -146,6 +164,8 @@ class SettingsScreens:
         return [
             self._toggle('Show subtitles', 'subtitles'),
             self._choice('Language', 'subtitle_language', list(LANGUAGES)),
+            self._choice('Second choice', 'subtitle_second_language', list(LANGUAGES), 'Used when the first language has no subtitles'),
+            self._toggle('Find subtitles online', 'online_subtitles'),
             self._choice('Text size', 'subtitle_size', ['small', 'normal', 'large']),
         ]
 
@@ -154,6 +174,9 @@ class SettingsScreens:
             self._choice('Quality', 'download_quality', list(QUALITIES),
                          'If a title does not have it, the nearest lower quality is downloaded'),
             self._toggle('Ask for the quality every time', 'ask_download_quality'),
+            *([self._choice('Subtitles', 'download_subtitles', ['ask', 'mine', 'no'],
+                            'Saved beside the video · needs Find subtitles online, under Subtitles')]
+              if self.source.extra_subtitles else []),
             self._choice('Speed limit', 'download_speed', list(SPEEDS), 'Applies to each download separately'),
             self._choice('Downloads at the same time', 'download_concurrency', [1, 2, 3],
                          'Higher values share your connection and use more CPU and disk'),
@@ -195,10 +218,9 @@ class SettingsScreens:
             self.save_setting('user_name', value)
 
     def _general_rows(self):
-        from . import cli
         return [
             self._toggle('Notify when downloads finish', 'notifications'),
-            ('Site address', cli.scraper.base_url or 'Automatic', self._change_site_address),
+            self._toggle('Tell me about new versions', 'check_updates'),
             ('Check for problems', '', self.show_doctor),
         ]
 
@@ -231,6 +253,7 @@ class SettingsScreens:
             self._toggle('Remember my searches', 'remember_searches'),
             ('Clear watch history', f'{history} entries', self.confirm_clear_history),
             ('Clear recent searches', f'{searches} searches', self._clear_searches),
+            ('Clear subtitle choices', '', self._clear_subtitles),
         ]
 
     def confirm_clear_history(self):
@@ -243,6 +266,15 @@ class SettingsScreens:
         from .search import RecentSearches
         RecentSearches().clear()
         self.search_history = []
+
+    def _clear_subtitles(self):
+        if self.run_fzf(['Keep', 'Clear'], title='Clear subtitle choices and downloaded subtitles?',
+                        subtitle='Also forgets which title each page was matched with') != 1:
+            return
+        from .public_data import remove_old
+        for store in (self.subtitle_choices, self.title_ids):
+            store.path.unlink(missing_ok=True)
+        remove_old(self.subtitle_folder, keep=-1)
 
     def _backup_rows(self):
         return [

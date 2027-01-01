@@ -63,7 +63,7 @@ class PlayerLaunchTests(unittest.TestCase):
     def test_proxy_start_failure_is_cleaned_up_without_starting_watcher(self):
         self.proxy.return_value.start.side_effect = OSError('proxy failed')
         with self.assertLogs('cenima.mpv', level='ERROR'):
-            self.assertEqual(run_mpv_monitored('https://vidtube.test/video.mp4')[0], 1)
+            self.assertEqual(run_mpv_monitored(StreamURL('https://cdn.test/video.mp4', use_proxy=True))[0], 1)
         self.proxy.return_value.stop.assert_called_once()
         self.watcher.start.assert_not_called()
         self.launch.assert_not_called()

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .config import CONFIG_DIR
 from .models import canonical_content_url, content_identity, upgraded_content_identity
+from .providers import DEFAULT, provider_id
 
 
 class WatchLaterStore:
@@ -15,12 +16,14 @@ class WatchLaterStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._items = {}
+        self._older = None  # The file as it was before providers existed, kept at the first change.
         self.load()
 
     def load(self):
         with self._lock:
             try:
-                raw = json.loads(self.path.read_text(encoding='utf-8'))
+                original = self.path.read_bytes()
+                raw = json.loads(original.decode('utf-8'))
                 raw = raw if isinstance(raw, dict) else {}
                 self._items = {
                     (upgraded_content_identity(
@@ -28,6 +31,10 @@ class WatchLaterStore:
                         value.get('episode_number'), value.get('season_part'),
                         value.get('content_type') or 'movie') if isinstance(value, dict) else key): value
                     for key, value in raw.items()}
+                older = [value for value in self._items.values() if isinstance(value, dict) and not value.get('provider')]
+                self._older = original if older else None
+                for value in older:
+                    value['provider'] = DEFAULT
             except (FileNotFoundError, json.JSONDecodeError, OSError):
                 if self.path.exists():
                     backup = self.path.with_name(self.path.name + '.corrupt.bak')
@@ -36,6 +43,11 @@ class WatchLaterStore:
 
     def _write(self):
         from .atomic import atomic_write_json
+        if self._older is not None:
+            backup = self.path.with_name(self.path.name + '.before-providers.bak')
+            if not backup.exists():
+                backup.write_bytes(self._older)
+            self._older = None
         atomic_write_json(self.path, self._items)
 
     @staticmethod
@@ -56,6 +68,7 @@ class WatchLaterStore:
         record = dict(item)
         record['catalog_url'] = canonical_content_url(record.get('url') or record.get('catalog_url') or '')
         record['show_url'] = canonical_content_url(record.get('show_url') or record.get('url') or '')
+        record['provider'] = record.get('provider') or provider_id(record['show_url'])
         with self._lock:
             self._items = dict(self._items)
             self._items[identity] = record

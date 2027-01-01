@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import threading
+import time
 
 from .models import canonical_content_url
 
@@ -83,8 +84,11 @@ class IntroStore:
 class IntroSkipper:
     """Runs beside one playback. The watcher calls it with its player connection."""
 
-    def __init__(self, store, show_url, automatic=True):
-        self.store, self.show_url, self.automatic = store, show_url, automatic
+    pauses = (8,)  # Seconds. While the video fills its buffer, a slow connection has no room for the search.
+
+    def __init__(self, store, show_url, automatic=True, find=None):
+        """``find(duration)`` looks up (start, end) in its own thread, for a show without a marked intro."""
+        self.store, self.show_url, self.automatic, self._find = store, show_url, automatic, find
         self.intro = store.get(show_url)
         self._marked_start = None
         self._skipped = None  # (position before the skip, position after it)
@@ -97,12 +101,35 @@ class IntroSkipper:
 
     def position(self, player, seconds):
         """Called with every new position; skips a known intro once per playback."""
+        if self._find and self.automatic and not self.intro:
+            self._look_up(player)
         intro = self.intro
         if self._done or not self.automatic or not intro or intro['mode'] != 'auto':
             return
         if intro['start'] <= seconds < intro['end'] - 2:
             self._done = True
             self._jump(player, seconds, intro['end'], 'Intro skipped · F5 to watch it')
+
+    def _look_up(self, player):
+        duration = player.get_property('duration')
+        if isinstance(duration, (int, float)) and duration > 0:
+            find, self._find = self._find, None
+            threading.Thread(target=self._search, args=(find, duration), daemon=True, name='intro').start()
+
+    def _search(self, find, duration):
+        for pause in self.pauses + (None,):
+            try:
+                span = find(duration)
+            except Exception as exc:
+                logger.warning('The intro could not be looked up: %s', exc)
+                if pause is not None:
+                    time.sleep(pause)
+                    continue
+                return
+            # The user may have marked the intro in the meantime.
+            if span and not self.intro:
+                self.intro = {'start': span[0], 'end': span[1], 'mode': 'auto'}
+            return
 
     def message(self, player, args):
         if len(args) < 3 or args[0] != MESSAGE:

@@ -88,6 +88,11 @@ def clean_show_title(title: str) -> str:
     cleaned = re.sub(r'\s+', ' ', cleaned).strip(' .-_:')
     return cleaned
 
+def burned_language(title: Optional[str]) -> Optional[str]:
+    """Language of the text inside the picture, from the site's own title: 'ar', '' for dubbed, None if not stated."""
+    title = str(title or '')
+    return 'ar' if 'مترجم' in title else '' if 'مدبلج' in title else None
+
 def collection_name(title: str) -> str:
     """'سلسلة افلام جومانجي Jumanji مترجمة' -> 'Jumanji'; terminals cannot draw the Arabic part well."""
     text = re.sub(r"[\u0600-\u06ff]+", "\n", title or "")

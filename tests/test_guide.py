@@ -19,7 +19,7 @@ from cenima.history import HistoryManager
 from cenima.models import PlaybackOutcome
 from cenima.next_up import NextUp, find_next
 from cenima.picker import RichPicker
-from cenima.provider import ProviderFallback
+from cenima.providers.topcinema import TopCinema
 from cenima.scraper import TopCinemaScraper
 from cenima.setup_tools import refresh_path
 
@@ -155,7 +155,7 @@ def test_errors_are_explained(error, expected):
 def test_a_failure_the_scraper_only_noted_is_reported_but_an_empty_answer_is_not():
     provider = Mock(base_url=SITE, last_error='from an earlier page')
     provider.get_show_details.return_value = None
-    fallback = ProviderFallback(['https://a.test'])
+    fallback = TopCinema(['https://a.test'])
     fallback._providers = {'https://a.test': provider}
     assert fallback.get_show_details('x') is None
 
@@ -183,7 +183,7 @@ def test_error_page_says_what_to_do(app):
 
 
 def test_menu_runs_the_chosen_action_and_every_command_exists(app):
-    app.show_library = Mock()
+    app.show_library = AsyncMock()
     answer(app, 'Library')
     asyncio.run(app.show_menu())
     app.show_library.assert_called_once()
@@ -193,9 +193,9 @@ def test_menu_runs_the_chosen_action_and_every_command_exists(app):
     app.show_library.assert_called_once()
 
     for name in ('show_history_menu', 'show_watch_later', 'show_latest', 'show_download_queue', 'show_browse',
-                 'show_menu', 'show_help', 'show_collections'):
+                 'show_menu', 'show_help', 'show_collections', 'show_discover'):
         setattr(app, name, AsyncMock())
-    for name in ('show_settings', 'theme_selector', 'show_doctor', 'show_setup', 'export_settings', 'import_settings'):
+    for name in ('show_settings', 'theme_selector', 'show_doctor', 'show_setup', 'show_update', 'export_settings', 'import_settings'):
         setattr(app, name, Mock())
     app.run_fzf = Mock(return_value=None)
     with patch('cenima.storage.open_media_folder'):
@@ -293,10 +293,11 @@ def test_finishing_an_episode_needs_no_lookup(app, tmp_path):
 
 def test_setup_saves_the_choices_and_only_opens_on_the_first_start(app, tmp_path):
     with patch.object(guide, 'installed', return_value=True):
-        answer(app, 'Start', '720p', 'Use this', 'Start watching')
+        answer(app, 'Start', 'TopCinema', '720p', 'Use this', 'Start watching')
         app.show_setup()
     saved = cli_module.Config()
     assert (saved.stream_quality, saved.download_quality) == ('720p', '720p')
+    assert not saved.online_subtitles and saved.subtitle_language == 'ar'
     assert (tmp_path / 'config.json').exists()
 
 

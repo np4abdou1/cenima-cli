@@ -189,6 +189,7 @@ class WatchStatus(str, Enum):
 
 class WatchProgress(BaseModel):
     content_id: Optional[str] = None
+    provider: str = "topcinema"  # Entries saved before there were several all came from it.
     show_title: str
     show_url: Optional[str] = None
     content_type: str = "movie"

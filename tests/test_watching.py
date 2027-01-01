@@ -12,6 +12,7 @@ import cenima.cli as cli_module
 from cenima.intro import IntroSkipper, IntroStore, parse_span
 from cenima.models import PlaybackOutcome
 from cenima.mpv import run_mpv_monitored
+from cenima.next_up import find_next
 from cenima.picker import PickerAction
 from cenima.scraper import TopCinemaScraper, collection_name
 from test_guide import SITE, Site, answer, app, finish  # noqa: F401  (app is a fixture)
@@ -92,6 +93,57 @@ def test_a_whole_season_can_be_marked_and_the_next_season_follows(app):
     assert app.history.get_recent_history() == []
 
 
+def open_seasons(app, *steps):
+    """Walk through the season list; returns the labels shown each time."""
+    season_of(app)
+    pending, shown = list(steps), []
+
+    def pick(items, label, **options):
+        shown.append([label(item) for item in items])
+        step = pending.pop(0) if pending else None
+        if step is None:
+            return None
+        key, position = step
+        return PickerAction(key, items[position], position) if key else items[position]
+    app.run_fzf_objects = pick
+    with patch.object(cli_module, 'scraper', Site()):
+        asyncio.run(app.handle_series(Site().get_show_details('')))
+    return shown
+
+
+def test_w_marks_a_whole_season_from_the_season_list(app):
+    finish(app, '1', position=300)
+    shown = open_seasons(app, ('watched', 0))
+    assert 'atched' not in shown[0][0]
+    assert '✓ Watched' in shown[1][0] and 'atched' not in shown[1][1]
+    assert [app.history.get_progress('Suits', 1, number, show_url=SHOW).time_pos for number in '12'] == [300, 0]
+    assert find_next(Site(), app.history.get_recent_history()[0])['url'].endswith('/s2/e1')
+    # Pressing it again asks first, and keeping is the default.
+    answer(app, 'Keep')
+    assert '✓ Watched' in open_seasons(app, ('watched', 0))[1][0]
+    answer(app, 'Mark as not watched')
+    assert 'atched' not in open_seasons(app, ('watched', 0))[1][0]
+    assert app.history.get_recent_history() == []
+
+
+def test_the_whole_series_can_be_marked_and_a_part_shows_its_count(app):
+    finish(app, '1')
+    shown = open_seasons(app, (None, 2))
+    assert '1 watched' in shown[0][0]
+    assert all('✓ Watched' in label for label in shown[1][:2])
+    assert len(app.history.get_recent_history()) == 4
+    latest = app.history.get_recent_history()[0]
+    assert (latest.season_number, latest.episode_number) == (2, '2')
+
+
+def test_nothing_is_marked_when_a_season_cannot_be_loaded(app):
+    season_of(app)
+    seasons = Site().get_show_details('')['seasons']
+    app._load_with_retry = AsyncMock(side_effect=[Site().fetch_season_episodes(seasons[0]), None])
+    asyncio.run(app.toggle_seasons(seasons))
+    assert app.history.get_recent_history() == []
+
+
 def test_w_toggles_the_highlighted_episode(app):
     episodes = Site().fetch_season_episodes({'url': 's'})
     season = season_of(app)
@@ -160,7 +212,7 @@ def test_intro_menu(app):
     season_of(app)
     app.ask_text = Mock(side_effect=['nonsense', '0:45-2:15'])
     screens = answer(app, 'Type', 'Back', 'Type', 'Only when', 'Forget', 'Back')
-    app.edit_intro()
+    asyncio.run(app.edit_intro())
     assert screens[1].title == 'The intro was not saved'
     assert '0:45 to 2:15 · automatically' in screens[3].subtitle and 'only when' in screens[4].subtitle
     assert app.intros.get(SHOW) is None

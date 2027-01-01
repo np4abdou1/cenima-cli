@@ -110,10 +110,10 @@ def test_changes_are_visible_and_saved_at_once(app):
 
 
 def test_every_section_opens_and_returns(app):
-    names = ['Streaming', 'Player', 'Subtitles', 'Downloads', 'Appearance', 'General', 'Privacy', 'Backup']
+    names = ['Provider', 'Streaming', 'Player', 'Subtitles', 'Downloads', 'Appearance', 'General', 'Privacy', 'Backup']
     screens = answer(app, *[step for name in names for step in (name, None)], None)
     app.show_settings()
-    assert len(screens) == 17 and all(len(items) > 1 for _, items, _ in screens)
+    assert len(screens) == 19 and all(len(items) > 1 for _, items, _ in screens)
 
 
 def test_download_changes_reach_a_running_queue(app, tmp_path):
@@ -156,7 +156,7 @@ def test_site_address_is_only_adopted_when_it_works(app):
     app.ask_text = Mock(return_value='example.test')
     with patch.object(cli_module, 'scraper', Mock(base_url='https://site.test')) as scraper:
         scraper.check_address.return_value = None
-        screens = answer(app, 'General', 'Site address', 'Enter', 'Back', None, None)
+        screens = answer(app, 'Provider', 'Site address', 'Enter', 'Back', None, None)
         app.show_settings()
     scraper.check_address.assert_called_once_with('https://example.test')
     assert 'could not be changed' in screens[3][0]

@@ -149,6 +149,8 @@ def rename_managed_title(store, identity, show_title):
         if source != destination and destination.exists() and not source.exists():
             destination.rename(source)
         raise
+    from .subtitles import sidecar
+    sidecar.follow(source, destination)
     return destination
 
 
@@ -163,7 +165,7 @@ def consolidate(store, directory, imports=()):
     records = [{'path': row['path'], 'filename': Path(row['path']).name,
                 'metadata': json.loads(row['metadata'])} for row in rows if row['available']]
     records.extend(imports)
-    planned, duplicates, moved = {}, [], []
+    planned, duplicates, moved, names = {}, [], [], {}
     for record in records:
         source = Path(record['path']).resolve()
         filename = record['filename']
@@ -182,6 +184,7 @@ def consolidate(store, directory, imports=()):
             if not same_file_bytes(source, existing):
                 raise FileExistsError(f'Different files share this name: {filename}. Nothing was moved.')
             duplicates.append(source)
+            names[source] = filename
         else:
             planned[destination] = source
     try:
@@ -242,7 +245,11 @@ def consolidate(store, directory, imports=()):
             if destination.exists() and not source.exists():
                 shutil.move(str(destination), str(source))
         raise
+    from .subtitles import sidecar
+    for source, destination in moved:
+        sidecar.follow(source, destination)
     for source in set(duplicates):
         if source not in planned and source.exists():
             source.unlink()
+            sidecar.follow(source, target / names[source])
     return {'moved': len(moved), 'deduplicated': len(set(duplicates)), 'folder': str(target)}

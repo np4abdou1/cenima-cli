@@ -1,7 +1,7 @@
 """Say what went wrong, and what to do about it, without technical terms."""
 import re
 
-ADDRESS_HELP = 'If other websites open normally, try /settings → General → Site address.'
+ADDRESS_HELP = 'If other websites open normally, try /settings → Provider → Site address, or another provider.'
 _HTTP = re.compile(r'\b(?:HTTP(?: Error)?|status(?: code)?)\D{0,3}(\d{3})\b', re.I)
 _CASES = (
     (r'no space left|disk full|not enough space|winerror 112',
@@ -35,6 +35,8 @@ def _http(code):
 def explain(error):
     """(what happened, what to do) for an exception or its text."""
     text = ' '.join(str(error).split())
+    if hasattr(error, 'advice'):
+        return text, error.advice
     match = _HTTP.search(text)
     known = _http(int(match[1])) if match else None
     if known:
@@ -44,5 +46,7 @@ def explain(error):
             return what, advice
     if isinstance(error, (ConnectionError, TimeoutError)):
         return _CASES[-1][1:]
+    if text.startswith('This version of cenima-cli cannot open'):
+        return text, 'It was saved by a newer version. Update with /update.'
     detail = f' ({text[:120]})' if text else ''
     return 'Something went wrong', f'Retry, or run /doctor to check this computer.{detail}'

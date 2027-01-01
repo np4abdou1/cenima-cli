@@ -259,6 +259,6 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         cli.run_fzf_objects = Mock(side_effect=[item, None])
         cli.play_video = Mock()
         with patch('cenima.cli.scraper') as scraper:
-            cli.show_library()
+            await cli.show_library()
         scraper.assert_not_called()
         self.assertEqual(cli.play_video.call_args.args[0], '/local/Film.mp4')

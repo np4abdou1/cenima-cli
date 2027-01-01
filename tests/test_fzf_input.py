@@ -105,7 +105,7 @@ with patch('cenima.cli.CONSOLE', Console(file=io.StringIO())), patch('cenima.cli
             'cenima.cli.shutil.which', return_value='fzf'
         ), patch('cenima.cli.subprocess.Popen', return_value=process), patch(
             'cenima.cli.RichPicker'
-        ) as fallback, self.assertLogs('cenima.cli', level='WARNING'):
+        ) as fallback, self.assertLogs('cenima.lists_ui', level='WARNING'):
             fallback.return_value.pick.return_value = 1
             self.assertEqual(app.run_fzf(['first', 'second']), 1)
             process.kill.assert_called_once()

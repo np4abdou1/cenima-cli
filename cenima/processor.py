@@ -4,21 +4,9 @@ from urllib.parse import urlparse, urljoin
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 
+from .providers.base import StreamURL
+
 logger = logging.getLogger(__name__)
-
-class StreamURL(str):
-    """String subclass that preserves stream-specific headers and referer."""
-    referer: str = ""
-    headers: dict = {}
-
-    height = None  # Quality that was actually selected, when the server states it.
-
-    def __new__(cls, content: str, referer: str = "", headers: dict = None, height: int = None):
-        obj = super().__new__(cls, content)
-        obj.referer = referer or ""
-        obj.headers = headers or {}
-        obj.height = height
-        return obj
 
 class ServerProcessor:
     """Universal multi-server video extractor supporting VidTube, UpDown, Mdiaload, BowFile, Ddownload, 1CloudFile, etc."""

@@ -99,6 +99,7 @@ def fact_lines(details, roomy=False):
         ('Genre', translate(details.get('genres'), GENRES)[:4]),
         ('Origin', translate(details.get('country'), COUNTRIES)[:2] + translate(details.get('language'), LANGUAGES)[:2]),
         ('Cast', cast[:4])) if names]
+    rows += [(label, escape(str(details[key]))) for label, key in (('License', 'licence'), ('Source', 'source')) if details.get(key)]
     if not roomy:
         return [line for line in [' · '.join(numbers)] + [value for _, value in rows] if line]
     block = [f'[dim]{label.ljust(8)}[/]{value}' for label, value in rows]

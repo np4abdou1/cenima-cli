@@ -8,7 +8,7 @@ from difflib import SequenceMatcher
 from typing import Dict, List
 
 from .config import CONFIG_DIR
-from .scraper import clean_show_title
+from .providers import item_title
 
 logger = logging.getLogger(__name__)
 CLOSE_ENOUGH = 0.78
@@ -28,7 +28,7 @@ def _words(text):
 
 def relevance(result, query):
     """Sort key: exact title, then prefix, contained, all words, similar, everything else."""
-    title = _words(clean_show_title(result.get('title', '')))
+    title = _words(item_title(result))
     wanted = _words(query)
     metadata = result.get('metadata') or {}
     rating = float(metadata.get('rating') or metadata.get('imdb_rating') or 0)
@@ -52,7 +52,7 @@ def relevance(result, query):
 def closeness(query, title):
     """How well a misspelled query matches the best part of a title, from 0 to 1."""
     wanted = _words(query).replace(' ', '')
-    text = _words(clean_show_title(title)).replace(' ', '')
+    text = _words(title).replace(' ', '')
     if not wanted or not text:
         return 0.0
     if wanted in text:
@@ -90,7 +90,7 @@ def find_titles(scraper, query):
             # The exact search did answer, so "no results" is still a truthful outcome.
             logger.debug('Spelling search failed for %r: %s', variant, exc)
             break
-        scored = [(closeness(query, item.get('title', '')), item) for item in candidates]
+        scored = [(closeness(query, item_title(item)), item) for item in candidates]
         close = [(score, item) for score, item in scored if score >= CLOSE_ENOUGH]
         if close:
             close.sort(key=lambda pair: -pair[0])
@@ -125,7 +125,7 @@ class RecentSearches:
 
 
 def _title_key(item):
-    return item.get('type'), _words(clean_show_title(item.get('title', '')))
+    return item.get('type'), _words(item_title(item))
 
 
 def new_titles(items, known):

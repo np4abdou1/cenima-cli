@@ -4,10 +4,17 @@ import subprocess
 from rich.markup import escape
 
 from .config import __author__, __license__, __version__
+from .models import canonical_content_url
+from .providers.topcinema import COLLECTIONS
 from .setup_tools import TOOLS, install_command, installed, manual_steps, refresh_path
 
 MENU = (
-    ('/browse', 'Find something to watch', 'Top rated, Netflix, movies, series, anime'),
+    ('/provider', 'Provider', 'Choose where films and series come from'),
+    ('/browse', 'Find something to watch', 'Lists of the provider you use, without searching'),
+    ('/popular', 'Popular this month', 'What most people watch there now'),
+    ('/best', 'Best rated', 'Films with the best ratings of viewers'),
+    ('/surprise', 'Surprise me', 'A film that viewers liked, chosen at random'),
+    ('/decades', 'Films by decade', 'From the 1910s to the 1970s'),
     ('/collections', 'Movie collections', 'Every film of a series together, in order'),
     ('/continue', 'Continue watching', 'Your latest title, or its next episode'),
     ('/last-eps', 'Latest episodes', 'Newly added to the site'),
@@ -21,11 +28,14 @@ MENU = (
     ('/theme', 'Colors', 'Change the color theme'),
     ('/doctor', 'Check for problems', 'See if everything needed is installed'),
     ('/setup', 'Setup assistant', 'Install missing programs, choose quality and folder'),
+    ('/update', 'Update', 'See if a newer version is available'),
     ('/help', 'Help', 'Every command and key'),
     ('exit', 'Exit', 'Downloads continue next time'),
 )
 OTHER_COMMANDS = (
     ('/menu', 'Show every action in one list'),
+    ('/archive', 'Use Internet Archive, and show its lists'),
+    ('/videos', 'Use your own video files, and show them'),
     ('/1 /2 /3', 'Continue a title listed on the home screen'),
     ('/export', 'Save your settings to a file'),
     ('/import', 'Load settings from a file'),
@@ -39,24 +49,10 @@ KEYS = (
     ('PgUp PgDn', 'Move one page'),
     ('o', 'More actions for the selected episode or library item'),
     ('d', 'Download the selected episode'),
-    ('w', 'Mark the selected episode as watched, or not watched'),
+    ('w', 'Mark the selected episode or season as watched, or not watched'),
     ('m', 'Choose several episodes to download; Tab marks one, a marks all'),
     ('F6 F7', 'In the player: mark where an intro starts and ends. Later episodes skip it'),
     ('F5', 'In the player: skip the intro now, or go back after a skip'),
-)
-COLLECTIONS = '/movies-collections/'
-CATEGORIES = (
-    ('Top rated movies', '/top-rating-imdb/'),
-    ('Top rated series', '/top-rating-imdb-series/'),
-    ('Movies', '/category/افلام-اجنبي-8/'),
-    ('Movie collections', COLLECTIONS),
-    ('Series', '/category/مسلسلات-اجنبي/'),
-    ('Netflix movies', '/netflix-movies/'),
-    ('Netflix series', '/netflix-series/?cat=7'),
-    ('Asian movies', '/category/افلام-اسيوي/'),
-    ('Asian series', '/category/مسلسلات-اسيوية/'),
-    ('Anime movies', '/category/افلام-انمي-2/'),
-    ('Anime series', '/category/anime-series/'),
 )
 QUALITY_CHOICES = (
     ('best', 'Best available', 'Uses the most data'),
@@ -74,10 +70,11 @@ class GuideScreens:
         return [f'{name.ljust(width)}[dim]{escape(text)}[/]' for name, text in rows]
 
     async def show_menu(self):
-        choice = self.run_fzf(self._described([(name, text) for _, name, text in MENU], 25),
+        rows = [row for row in MENU if self._offers(row[0])]
+        choice = self.run_fzf(self._described([(name, text) for _, name, text in rows], 25),
                               title='Menu', subtitle='Enter: open · Esc: back to search')
         if choice is not None:
-            await self._run_menu_command(MENU[choice][0])
+            await self._run_menu_command(rows[choice][0])
 
     async def _run_menu_command(self, command):
         if command == 'exit':
@@ -86,7 +83,8 @@ class GuideScreens:
             await self.handle_command(command)
 
     async def show_help(self):
-        commands = [(command, f'{name} · {text}') for command, name, text in MENU if command != '/help']
+        commands = [(command, f'{name} · {text}') for command, name, text in MENU
+                    if command != '/help' and self._offers(command)]
         rows = commands + list(OTHER_COMMANDS) + list(KEYS)
         index = 0
         while True:
@@ -102,23 +100,25 @@ class GuideScreens:
         self.run_fzf(['Back'], title=f'cenima-cli v{__version__}', details=[f'Author: {__author__} · License: {__license__}'])
 
     async def show_browse(self):
+        """The lists of the provider in use; for the user's own files that is everything."""
         from . import cli
-        index = 0
+        if self.source.local:
+            return await self.show_videos()
+        lists, index = self.source.categories, 0
         while True:
-            choice = self.run_fzf([name for name, _ in CATEGORIES], title='Browse', initial_index=index,
+            choice = self.run_fzf([name for name, _ in lists], title=f'Browse · {self.source.name}', initial_index=index,
                                   subtitle='Enter: open · Esc: back')
             if choice is None:
                 return
             index = choice
-            if await self._show_category(*CATEGORIES[choice], 'Esc: back to the lists') == cli.NavigationOutcome.SEARCH:
+            if await self._show_category(*lists[choice], 'Esc: back to the lists') == cli.NavigationOutcome.SEARCH:
                 return
 
     async def _show_category(self, name, path, back):
         from . import cli
 
         def fetch(address):
-            site = cli.scraper
-            return (site.get_collections if path == COLLECTIONS else site.get_category)(address)
+            return (cli.scraper.get_collections if path == COLLECTIONS else cli.scraper.get_category)(address)
         page = await self._load_with_retry(f'Loading {name}', fetch, path,
                                            empty_message='This list is empty right now.')
         if not page:
@@ -170,7 +170,11 @@ class GuideScreens:
             'episode_url': episode.get('url')}
 
     def mark_episodes(self, episodes, season, watched):
-        entries = [self._episode_entry(episode, season) for episode in episodes]
+        self._save_marks([self._episode_entry(episode, season) for episode in episodes], watched,
+                         season, self.current_episodes)
+
+    def _save_marks(self, entries, watched, season, season_episodes):
+        """``season`` holds the last entry; its episodes tell which one comes next."""
         try:
             self.history.set_watched(entries, watched)
             recent = self.history.get_recent_history(limit=5000)
@@ -178,9 +182,60 @@ class GuideScreens:
             self.run_fzf(['Back'], title='The watched mark could not be saved', subtitle=escape(str(exc)))
             return
         if watched and recent:
-            self.next_up.remember(recent[0], season, self.current_episodes)
+            self.next_up.remember(recent[0], season, season_episodes)
         else:
             self.next_up.keep_only(recent)
+
+    @staticmethod
+    def _season_key(season):
+        return season.get('season_number'), (season.get('season_part') or '').casefold()
+
+    def _watched_numbers(self, seasons):
+        """Watched episode numbers of the open show, for each of these seasons."""
+        show = canonical_content_url(getattr(self, 'current_show_url', None) or '')
+        found = {self._season_key(season): set() for season in seasons}
+        for item in self.history.get_recent_history(limit=100000) if show else ():
+            key = (item.season_number, (item.season_part or '').casefold())
+            if key in found and (item.status == 'completed' or item.progress_pct >= 85) \
+                    and canonical_content_url(item.show_url or '') == show:
+                found[key].add(item.episode_number)
+        return found
+
+    def _remember_size(self, season, episodes):
+        self._season_sizes = {**getattr(self, '_season_sizes', {}), season.get('url'): len(episodes)}
+
+    def _season_mark(self, season, watched):
+        """The site lists episodes only inside a season, so the total is known once it was opened."""
+        count = len(watched.get(self._season_key(season), ()))
+        size = getattr(self, '_season_sizes', {}).get(season.get('url')) if season.get('url') else None
+        if not count:
+            return ''
+        if size and count >= size:
+            return '   [green]✓ Watched[/]'
+        return f'   [yellow]{count}{f" of {size}" if size else ""} watched[/]'
+
+    async def toggle_seasons(self, seasons):
+        """Mark every episode of these seasons as watched, or as not watched when all of them already are."""
+        from . import cli
+        loaded = []
+        for season in seasons:
+            name = season.get('display_label') or f"Season {season.get('season_number', '?')}"
+            episodes = await self._load_with_retry(
+                f'Loading {name}', cli.scraper.fetch_season_episodes, season,
+                empty_message=f'No episodes available for {name}.')
+            if not episodes:
+                return  # Nothing is marked unless everything could be loaded.
+            episodes = sorted(episodes, key=self._episode_sort_key)
+            self._remember_size(season, episodes)
+            loaded.append((season, episodes))
+        entries = [self._episode_entry(episode, season) for season, episodes in loaded for episode in episodes]
+        watched = self._watched_numbers(seasons)
+        everything = all(entry['episode_number'] in watched[self._season_key(entry)] for entry in entries)
+        if everything and self.run_fzf(
+                ['Keep as watched', 'Mark as not watched'], title=f'{len(entries)} episodes are marked as watched',
+                subtitle='Not watched also forgets the saved positions') != 1:
+            return
+        self._save_marks(entries, not everything, *loaded[-1])
 
     def _choose_marks(self, episode, season):
         """Mark one episode, everything up to it, or the whole season."""
@@ -208,9 +263,43 @@ class GuideScreens:
     def _intro_summary(self):
         from .intro import MODES, clock
         saved = self.intros.get(getattr(self, 'current_show_url', None))
-        return f"{clock(saved['start'])} to {clock(saved['end'])} · {MODES[saved['mode']].lower()}" if saved else 'not set'
+        return f"{clock(saved['start'])} to {clock(saved['end'])} · {MODES[saved['mode']].lower()}" if saved else (
+            'found online when possible' if self._finds_intros() else 'not set')
 
-    def edit_intro(self):
+    def _anime(self):
+        """True, False, or None when the provider of the open show does not say."""
+        from .providers import provider_of
+        url = getattr(self, 'current_show_url', None)
+        return provider_of(url).is_anime(getattr(self, 'current_details', None), url)
+
+    def _finds_intros(self):
+        return self._preference('skip_intro') and self._preference('anime_intros') and self._anime() is not False
+
+    def _ask_anime_intros(self):
+        """Once, when the first anime episode is opened."""
+        from .settings_io import apply_settings
+        if self._anime() is not True or self._preference('intros_asked') or not self._preference('skip_intro'):
+            return
+        choice = self.run_fzf(['Skip them', 'No'], title='Skip the intros of anime automatically?',
+                              subtitle='You can change this under Streaming in /settings',
+                              details=self._wrapped('The times come from AniSkip, where viewers share them. Only the title and the '
+                                                    'episode are sent, never anything about you. F5 brings an intro back.'))
+        try:
+            apply_settings(self.config, {'intros_asked': True, 'anime_intros': choice == 0})
+        except OSError as exc:
+            self.run_fzf(['Continue'], title='The choice could not be saved', subtitle=escape(str(exc)))
+
+    def intro_finder(self, season_num, ep_num):
+        """Looks up the intro of the episode about to play, or None. Called with the length of the video."""
+        if not self._finds_intros():
+            return None
+        from .anime import AnimeIntros
+        episode = self.current_episodes[self.current_episode_index] if self.current_episodes else None
+        video, finder = self._subtitle_video(season_num, ep_num, episode), self._subtitle_finder()
+
+        return (lambda duration: AnimeIntros(self.subtitle_folder).find(video, finder, duration)) if video else None
+
+    async def edit_intro(self, season_num=None, ep_num=None, episode=None):
         """The intro of the current show: when to skip it, and its times."""
         from .intro import MODES, parse_span
         url = self.current_show_url
@@ -218,7 +307,10 @@ class GuideScreens:
             saved = self.intros.get(url)
             modes = list(MODES) if saved else []
             rows = [f'Skip it: {MODES[mode]}' + ('  ✓' if mode == saved['mode'] else '') for mode in modes]
-            actions = ['Type the times'] + (['Forget this intro'] if saved else []) + ['Back']
+            known = self.title_ids.get(url) if self._finds_intros() and ep_num is not None else None
+            match = [] if not self._finds_intros() or ep_num is None else [
+                'Wrong title or episode?' + (f" · {escape(known['title'])}" if known else '')]
+            actions = ['Type the times'] + (['Forget this intro'] if saved else []) + match + ['Back']
             choice = self.run_fzf(
                 rows + actions, title=f'Intro of {escape(self.current_show_title)}', subtitle=self._intro_summary(),
                 details=self._wrapped('Easiest: while watching, press F6 where the intro starts and F7 where it ends. '
@@ -230,6 +322,10 @@ class GuideScreens:
                     self.intros.save(url, saved['start'], saved['end'], modes[choice])
                 elif actions[choice - len(modes)] == 'Forget this intro':
                     self.intros.forget(url)
+                elif match and actions[choice - len(modes)] == match[0]:
+                    video = self._subtitle_video(season_num, ep_num, episode)
+                    if await self._confirm_title(video):
+                        await self._confirm_episode(video)
                 else:
                     text = self.ask_text('Start and end, like 0:45-2:15')
                     if text:
@@ -264,6 +360,27 @@ class GuideScreens:
                 self.install_tool(tool)
             else:
                 self.run_fzf(['Back'], title=escape(result['name']), details=self._wrapped(result['fix']))
+
+    def _new_version(self):
+        return self.updates.available if self._preference('check_updates') else ''
+
+    def show_update(self):
+        """Asks GitHub now, also when the automatic check is turned off."""
+        from .updates import RELEASE_PAGE, update_command
+        with self._working('Looking for a new version'):
+            answered = self.updates.check()
+        latest = self.updates.available
+        if not latest:
+            self.run_fzf(['Back'], title='You have the latest version' if answered else 'GitHub did not answer',
+                         subtitle=f'Installed: {__version__}' + ('' if answered else ' · try again later'))
+            return
+        while self.run_fzf(
+                ['Back', 'See what changed in the browser'], title=f'Version {latest} is available',
+                subtitle=f'Installed: {__version__}',
+                details=['Close cenima-cli, then run this in the terminal:', ' ',
+                         f'[bold]{escape(update_command())}[/]', ' ',
+                         'Your settings, history, library and downloads are kept.']) == 1:
+            self.open_in_browser(RELEASE_PAGE)
 
     def show_tools(self, done='Continue'):
         """Every program with its state; returns when the user moves on."""
@@ -324,13 +441,18 @@ class GuideScreens:
     def show_setup(self):
         """A few questions; every step can be skipped with Esc and changed later."""
         begin = self.run_fzf(['Start', 'Skip'], title='Welcome to cenima-cli', details=[
-            'Three quick steps: programs, video quality and download folder.',
+            'A few quick steps: programs, provider, video quality and download folder.',
             'You can change everything later in /settings.'])
         if begin == 0:
             if not all(installed(tool) for tool in TOOLS if tool.needed):
                 self.show_tools()
+            picked = self._pick_provider('Where should films and series come from?')
+            if picked:
+                self.use_provider(picked, ask_subtitles=False)
             self._setup_quality()
             self._setup_folder()
+            if self.source.extra_subtitles:
+                self._setup_subtitles()
         # A saved settings file is what tells the next start that this was done.
         self.config.save()
         if begin == 0:
@@ -351,6 +473,24 @@ class GuideScreens:
                 apply_settings(self.config, {'stream_quality': values[choice], 'download_quality': values[choice]})
             except OSError as exc:
                 self.run_fzf(['Continue'], title='The quality could not be saved', subtitle=escape(str(exc)))
+
+    def _setup_subtitles(self):
+        """Asked once, for providers that take subtitles; nothing is searched online unless the user picks a language here or in the settings."""
+        from .settings_io import apply_settings
+        from .subtitles import MAIN, language_name
+        languages = list(MAIN)
+        current = self._preference('subtitle_language') if self._preference('online_subtitles') else ''
+        choice = self.run_fzf(['Only what the video has'] + [language_name(code) for code in languages],
+                              title='Which subtitles do you want?',
+                              initial_index=languages.index(current) + 1 if current in languages else 0,
+                              details=self._wrapped('A language is searched online while the video opens. You can also choose '
+                                                    'for one video on its own page. Only the title is sent, never anything about you.'))
+        answer = {} if choice is None else (
+            {'online_subtitles': True, 'subtitle_language': languages[choice - 1]} if choice else {'online_subtitles': False})
+        try:
+            apply_settings(self.config, {'subtitles_asked': True, **answer})
+        except OSError as exc:
+            self.run_fzf(['Continue'], title='The choice could not be saved', subtitle=escape(str(exc)))
 
     def _setup_folder(self):
         while self.run_fzf(['Use this folder', 'Choose another folder'], title='Where should downloads go?',

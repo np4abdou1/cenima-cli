@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 from .config import HISTORY_FILE, COMPLETED_THRESHOLD
 from .models import (WatchProgress, WatchStatus, content_identity, canonical_content_url,
                      upgraded_content_identity)
+from .providers import provider_id
 
 logger = logging.getLogger(__name__)
 
@@ -100,10 +101,13 @@ class HistoryManager:
                 if key not in migrated or value.get("last_watched", 0) >= migrated[key].get("last_watched", 0):
                     migrated[key] = value
             self._history = migrated
+            unnamed = any(isinstance(value, dict) and "provider" not in value for value in raw.values())
             if changed:
-                backup = self.history_file.with_suffix(self.history_file.suffix + ".legacy.bak")
-                if not backup.exists():
-                    backup.write_bytes(original)
+                # One untouched copy from before each change of the format.
+                for ending in (".legacy.bak",) + ((".before-providers.bak",) if unnamed else ()):
+                    backup = self.history_file.with_suffix(self.history_file.suffix + ending)
+                    if not backup.exists():
+                        backup.write_bytes(original)
                 self._write_locked()
             yield
 
@@ -205,6 +209,7 @@ class HistoryManager:
         prog = WatchProgress(
             content_id=key if content_id or show_url else None,
             season_part=season_part,
+            provider=provider_id(show_url),
             show_title=show_title,
             show_url=show_url,
             content_type=content_type,
@@ -272,6 +277,7 @@ class HistoryManager:
                 self._history[key] = WatchProgress(**{
                     **(known if isinstance(known, dict) else {}), **entry,
                     "content_id": key if entry.get("show_url") else None,
+                    "provider": provider_id(entry.get("show_url")),
                     "status": WatchStatus.COMPLETED, "progress_pct": 100.0,
                     # The last one given counts as the latest, so its next episode is suggested.
                     "last_watched": now + index * 0.001,
