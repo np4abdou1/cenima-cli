@@ -144,7 +144,10 @@ def test_only_secure_answers_of_a_sensible_size_are_read():
             self.closed = True
     answer = Answer()
     with patch.object(public_data.requests, 'get', return_value=answer) as get:
-        assert len(public_data.fetch('https://x.test/', 100)) == 100
+        body = public_data.fetch('https://x.test/', 100)
+        assert isinstance(body, bytes) and body == b'x' * 100
+        assert answer.closed
+        answer.closed = False
         with pytest.raises(ValueError):
             public_data.fetch('https://x.test/', 99)
         assert answer.closed

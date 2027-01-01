@@ -163,8 +163,12 @@ async def download_stream(url, directory, title, catalog_url, on_progress=None, 
 
 def clean_partials(root):
     """After a verified download, drop its fragments; recovered copies always stay."""
-    for entry in list(root.iterdir()):
-        if entry.is_dir() and entry.name != 'recovered':
+    # Only source IDs created by _download_stream are disposable.
+    base = root.parent.parent.resolve() / '.partial' / root.name
+    if root.resolve() != base:
+        return
+    for entry in root.iterdir():
+        if re.fullmatch(r'[0-9a-f]{16}', entry.name) and entry.is_dir() and entry.resolve() == base / entry.name:
             shutil.rmtree(entry, ignore_errors=True)
 
 

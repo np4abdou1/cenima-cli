@@ -71,7 +71,9 @@ def test_title_facts_are_correct_and_only_use_text_a_terminal_can_draw():
     assert fact_lines({}) == fact_lines(None) == []
 
 
-def test_facts_reach_both_kinds_of_list(app):
+def test_facts_reach_both_kinds_of_list(app, monkeypatch):
+    # Rich suppresses live updates under TERM=dumb even with force_terminal.
+    monkeypatch.setenv('TERM', 'xterm-256color')
     app.config = Mock()
     app.config.get_theme.return_value = cli_module.THEMES['blue']
     process = Mock(returncode=130)

@@ -24,6 +24,14 @@ from provider_contract import ProviderContract
 FILM, SHOW = 'folders:/film/example-film-2021', 'folders:/show/example-show'
 
 
+def test_scan_stops_inside_a_large_folder(tmp_path, monkeypatch):
+    root = tmp_path / 'many'
+    for name in ('c.mp4', 'b.MKV', 'a.mp4'):
+        video(root / name)
+    monkeypatch.setattr(own, 'MAX_FILES', 2)
+    assert [name for name, _ in own._files(root)[str(root)]] == ['a.mp4', 'b.MKV']
+
+
 def video(path, size=1_500_000):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('wb') as file:

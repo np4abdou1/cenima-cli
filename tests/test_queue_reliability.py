@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from cenima.download import DownloadResult, partial_root
+from cenima.download import DownloadResult, clean_partials, partial_root
 from cenima.history import HistoryManager
 from cenima.library import MediaStore
 from cenima.models import (WatchProgress, canonical_content_url, catalog_owner, content_identity,
@@ -208,6 +208,15 @@ class QueueTests(unittest.TestCase):
         saved = json.loads((partial_root(target, 'Show S01E01') / 'owner.json').read_text(encoding='utf-8'))
         self.assertEqual(saved['completed']['sha256'], 'abc')
 
+    def test_auto_cleanup_only_removes_transfer_folders(self):
+        root = partial_root(self.folder, 'Title')
+        source = root / '1234567890abcdef'
+        source.mkdir(parents=True)
+        for name in ('recovered', 'notes'):
+            (root / name).mkdir()
+        clean_partials(root)
+        self.assertEqual({p.name for p in root.iterdir()}, {'recovered', 'notes'})
+
     def test_cleanup_only_removes_fragments_of_finished_downloads(self):
         self.finish()
         self.store.enqueue(self.item('/two', 'Two'), self.folder)
@@ -226,6 +235,23 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(remove_leftovers(files), 5)
         self.assertTrue(all(path.exists() for path in kept))
         self.assertTrue((partial_root(self.folder, 'Two') / 'source' / 'a.part').exists())
+
+    def test_cleanup_skips_linked_title_directory(self):
+        target = self.root / 'unrelated'
+        (target / '1234567890abcdef').mkdir(parents=True)
+        (target / 'owner.json').write_text('{"completed": true}', encoding='utf-8')
+        saved = target / '1234567890abcdef' / 'notes.txt'
+        saved.write_bytes(b'keep')
+        link = partial_root(self.folder, 'Title')
+        link.parent.mkdir()
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        self.assertEqual(leftover_files(self.store, self.folder), [])
+        clean_partials(link)
+        self.assertEqual(saved.read_bytes(), b'keep')
 
     def test_cleanup_keeps_unfinished_work_when_the_folder_is_reached_through_a_link(self):
         self.store.enqueue(self.item('/two', 'Two'), self.folder)

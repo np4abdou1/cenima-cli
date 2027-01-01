@@ -101,9 +101,9 @@ def _files(root):
     found, count = {}, 0
     for folder, folders, names in os.walk(root):
         folders[:] = sorted(name for name in folders if not NOT_TITLES.fullmatch(name))
-        for name in sorted(names):
+        for name in sorted(name for name in names if name.lower().endswith(VIDEO)):
             stem, ending = os.path.splitext(name)
-            if ending.lower() not in VIDEO or name.startswith('.') or EXTRA.search(stem):
+            if name.startswith('.') or EXTRA.search(stem):
                 continue
             try:
                 size = os.stat(os.path.join(folder, name)).st_size
@@ -112,9 +112,9 @@ def _files(root):
             if size >= SMALLEST:
                 found.setdefault(folder, []).append((name, size))
                 count += 1
-        if count >= MAX_FILES:
-            logger.warning('Only the first %s videos are shown', MAX_FILES)
-            break
+                if count >= MAX_FILES:
+                    logger.warning('Only the first %s videos are shown', MAX_FILES)
+                    return found
     return found
 
 

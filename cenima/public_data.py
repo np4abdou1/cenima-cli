@@ -24,12 +24,12 @@ def fetch(url, limit, timeout=10):
     try:
         if response.status_code != 200:
             raise ConnectionError(f'HTTP {response.status_code}')
-        body = b''
+        body = bytearray()
         for chunk in response.iter_content():
-            body += chunk
-            if len(body) > limit:
+            if len(chunk) > limit - len(body):
                 raise ValueError('The answer is too large.')
-        return body
+            body.extend(chunk)
+        return bytes(body)
     finally:
         response.close()
 
