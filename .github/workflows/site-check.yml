@@ -1,0 +1,33 @@
+name: Daily site check
+
+# Tells the maintainers when the site moved or changed its pages.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/site-check.yml
+      - tools/site_check.py
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    name: Search, open and find a video
+    if: github.event_name != 'schedule' || github.repository == 'np4abdou1/cenima-cli'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install the application
+        run: python -m pip install -e .
+      - name: Check the live site
+        run: python tools/site_check.py
