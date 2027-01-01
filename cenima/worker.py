@@ -1,17 +1,22 @@
 """A dedicated asyncio thread keeps transfers alive while the TUI reads keys."""
 import asyncio
+import logging
 import threading
 import time
 from .download import download_catalog_item, redact_reason
 
+logger = logging.getLogger(__name__)
+
 
 class DownloadWorker:
     def __init__(self, store, scraper_factory, notifications_enabled=False, notify=None,
-                 max_concurrent=1, keep_partials=False):
+                 max_concurrent=1, keep_partials=False, subtitles=None):
+        """``subtitles(job, path, stopped)`` adds subtitles to a finished video and returns a note or ''."""
         self.store, self.scraper_factory = store, scraper_factory
         self.notifications_enabled = notifications_enabled
         self.notify = notify
         self.keep_partials = keep_partials
+        self.subtitles = subtitles
         self.max_concurrent = max(1, min(3, int(max_concurrent)))
         self._batch = {'completed': 0, 'failed': 0}
         self.thread = None
@@ -75,7 +80,8 @@ class DownloadWorker:
                     limit = max(1, min(3, int(self.max_concurrent)))
                     while len(self.active) < limit and not self.stopping.is_set():
                         job = self.store.next_pending()
-                        if job is None or not self.store.claim(job['id']):
+                        # A finished video whose subtitles are still being added keeps its place.
+                        if job is None or job['id'] in self.active or not self.store.claim(job['id']):
                             break
                         self.active[job['id']] = asyncio.create_task(self._process(job))
                         # A cancel request can arrive between the claim and the task.
@@ -145,7 +151,7 @@ class DownloadWorker:
             scraper = await asyncio.to_thread(self.scraper_factory)
             result = await download_catalog_item(
                 scraper,
-                {'url': job['catalog_url'], 'manager': job.get('manager') or 'builtin',
+                {'url': job['catalog_url'], 'provider': job.get('provider'), 'manager': job.get('manager') or 'builtin',
                  'quality': job.get('quality') or 'best',
                  'speed': job.get('speed') or 'unlimited',
                  'recover_existing': bool(job.get('recover')),
@@ -154,11 +160,14 @@ class DownloadWorker:
             )
             if result.path is None:
                 self.store.status(job['id'], 'delegated')
-                self.store.progress(job['id'], 'Handed to IDM; completion is managed externally')
+                self.store.progress(job['id'], 'Handed to IDM; completion is managed externally'
+                                    + (' · without subtitles' if job.get('subtitles') else ''))
             else:
                 self.store.complete(job, result.path, (result.integrity or {}).get('quality'))
-                self.store.progress(job['id'], '100% · Already present' if result.skipped else '100% · Complete')
+                done = '100% · Already present' if result.skipped else '100% · Complete'
+                self.store.progress(job['id'], done)
                 self._batch['completed'] += 1
+                await self._add_subtitles(job, result.path, done)
         except asyncio.CancelledError:
             stopping = self.stopping.is_set()
             self.store.settle(job['id'], 'pending' if stopping else 'cancelled',
@@ -168,6 +177,19 @@ class DownloadWorker:
             self.store.status(job['id'], 'failed', redact_reason(str(exc)))
             self.store.progress(job['id'], 'Failed · press Enter for details or r to retry')
             self._batch['failed'] += 1
+
+    async def _add_subtitles(self, job, path, done):
+        """The video is already in the library, so a problem here is only a note."""
+        if self.subtitles is None or not job.get('subtitles'):
+            return
+        note = 'Subtitles were not added'
+        try:
+            self.store.progress(job['id'], done + ' · Adding subtitles')
+            note = await asyncio.to_thread(self.subtitles, job, path, self.stopping.is_set)
+        except Exception as exc:
+            logger.warning('Subtitles were not added: %s', redact_reason(str(exc)))
+        finally:
+            self.store.progress(job['id'], done + (f' · {note}' if note else ''))
 
     def cancel(self, identity):
         """Cancel active, queued or interrupted work; False if another session runs it."""

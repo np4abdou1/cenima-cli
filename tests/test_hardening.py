@@ -11,7 +11,7 @@ from cenima.validation import (validate_http_url, validate_local_proxy_url,
 from cenima.diagnostics import log_path
 from cenima.cli import CinemaCLI
 from cenima.download import available_download_qualities, order_servers
-from cenima.provider import ProviderFallback
+from cenima.providers.topcinema import TopCinema
 from cenima.scraper import clean_show_title
 from cenima.settings_io import (SCHEMA_VERSION, export_settings,
                                 validate_settings_payload,
@@ -156,7 +156,7 @@ class P2FeatureTests(unittest.TestCase):
             })
 
     def test_provider_fallback_and_notification_callback(self):
-        fallback = ProviderFallback(['https://one.test', 'https://two.test'])
+        fallback = TopCinema(['https://one.test', 'https://two.test'])
         first = Mock()
         first.search.side_effect = OSError('offline')
         second = Mock()

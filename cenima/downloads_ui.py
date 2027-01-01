@@ -79,6 +79,9 @@ class DownloadScreens:
             if choice is None:
                 return
             manager = managers[choice]
+        languages = self.pick_download_subtitles()
+        if languages is None:
+            return
         records = []
         for item, season in entries:
             ep_num = self._normalize_episode_number(item.get('episode_number') or item.get('display_number')) if season else None
@@ -99,7 +102,10 @@ class DownloadScreens:
                 'episode_number': ep_num,
                 'episode_title': item.get('title') if season else None,
                 'manager': manager,
+                'subtitles': languages,
             })
+            if languages:
+                records[-1]['subtitle_video'] = self._download_details(records[-1], item)
         self._request_downloads(records, quality)
 
     def _request_downloads(self, records, quality=None):
@@ -118,7 +124,9 @@ class DownloadScreens:
         ) if text]
         if not totals['queued'] and not totals['active']:
             self.run_fzf(['Back'], title='Already downloaded', subtitle=' · '.join(parts) + (
-                             ' · to replace it in another quality, delete the file there first' if chosen else ' · /library'))
+                             ' · to replace it in another quality, delete the file there first' if chosen else
+                             ' · add subtitles in /library (o)' if any(record.get('subtitles') for record in records) else
+                             ' · /library'))
             return
         self.download_worker.start()
         parts.append(self._worker_error(wait=True) or '/downloads shows live progress')
@@ -342,7 +350,8 @@ class DownloadScreens:
             title = set_cell_size(title, title_width - 1) + '…'
         detail = re.sub(r'^\s*\d+(?:\.\d+)?%\s*(?:[·|]\s*)?', '', progress).strip()
         if job['status'] == 'completed':
-            detail = 'Already present' if 'Already present' in progress else 'Complete'
+            # What follows is a note, for example about subtitles.
+            detail = detail if detail.startswith(('Already present', 'Complete')) else 'Complete'
         elif job['status'] == 'pending' and not detail:
             detail = 'Waiting'
         detail = ''.join(ch if ch.isprintable() else ' ' for ch in detail)

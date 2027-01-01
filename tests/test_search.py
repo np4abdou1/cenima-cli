@@ -8,7 +8,7 @@ from rich.console import Console
 
 import cenima.cli as cli_module
 from cenima.models import NavigationOutcome
-from cenima.provider import ProviderFallback
+from cenima.providers.topcinema import TopCinema
 from cenima.scraper import SiteUnavailable, TopCinemaScraper
 from cenima.search import RecentSearches, closeness, find_titles, load_more, relevance
 
@@ -69,7 +69,7 @@ def test_empty_result_does_not_ask_every_mirror():
     providers = {f'https://{n}.test': Mock(base_url=f'https://{n}.test') for n in 'abc'}
     for provider in providers.values():
         provider.search.return_value = []
-    fallback = ProviderFallback(list(providers))
+    fallback = TopCinema(list(providers))
     fallback._providers = providers
     assert fallback.search('zzz') == []
     assert sum(provider.search.call_count for provider in providers.values()) == 1
@@ -79,7 +79,7 @@ def test_mirrors_sharing_one_address_are_asked_once_and_the_working_one_is_kept(
     a, b, c = (Mock(base_url=url) for url in (OLD, OLD, NEW))
     a.get_show_details.side_effect = OSError('offline')
     c.get_show_details.return_value = {'title': 'ok'}
-    fallback = ProviderFallback(['https://a.test', 'https://b.test', 'https://c.test'])
+    fallback = TopCinema(['https://a.test', 'https://b.test', 'https://c.test'])
     fallback._providers = {'https://a.test': a, 'https://b.test': b, 'https://c.test': c}
     assert fallback.get_show_details('x') == {'title': 'ok'}
     b.get_show_details.assert_not_called()

@@ -8,11 +8,12 @@ import sqlite3
 import time
 
 from .models import canonical_content_url
+from .providers import DEFAULT, provider_id
 
-SCHEMA_VERSION = 2
-FIELDS = ('catalog_url', 'show_url', 'show_title', 'download_title', 'content_type',
+SCHEMA_VERSION = 3
+FIELDS = ('provider', 'catalog_url', 'show_url', 'show_title', 'download_title', 'content_type',
           'season_number', 'season_label', 'season_part', 'episode_number', 'episode_title',
-          'manager', 'quality', 'speed')
+          'manager', 'quality', 'speed', 'subtitles', 'subtitle_video')
 STATUSES = ('pending', 'running', 'failed', 'completed', 'cancelled', 'delegated')
 
 
@@ -81,21 +82,34 @@ class MediaStore:
         with connection:
             connection.execute('BEGIN IMMEDIATE')
             # Another session may have upgraded while this one waited.
-            if connection.execute('PRAGMA user_version').fetchone()[0] >= SCHEMA_VERSION:
+            version = connection.execute('PRAGMA user_version').fetchone()[0]
+            if version >= SCHEMA_VERSION:
                 return
-            if connection.execute('SELECT 1 FROM jobs LIMIT 1').fetchone():
-                self._backup()
+            if connection.execute('SELECT 1 FROM jobs UNION ALL SELECT 1 FROM media LIMIT 1').fetchone():
+                self._backup(max(version, 1) + 1)
             columns = {row[1] for row in connection.execute('PRAGMA table_info(jobs)')}
             if 'progress' not in columns:
                 connection.execute("ALTER TABLE jobs ADD COLUMN progress TEXT NOT NULL DEFAULT ''")
             if 'recover' not in columns:
                 connection.execute('ALTER TABLE jobs ADD COLUMN recover INTEGER NOT NULL DEFAULT 0')
-            self._merge_mirror_duplicates(connection)
+            if version < 2:
+                self._merge_mirror_duplicates(connection)
+            self._name_providers(connection)
             connection.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
-    def _backup(self):
-        """Keep the queue exactly as it was before the one-time repair."""
-        target = self.path.with_name(self.path.stem + '.before-v2.sqlite3')
+    @staticmethod
+    def _name_providers(db):
+        """Everything saved before there were several providers came from the first one."""
+        for table in ('jobs', 'media'):
+            for row in db.execute(f'SELECT id,metadata FROM {table}').fetchall():
+                metadata = json.loads(row['metadata'])
+                if not metadata.get('provider'):
+                    db.execute(f'UPDATE {table} SET metadata=? WHERE id=?', (
+                        json.dumps({**metadata, 'provider': DEFAULT}, ensure_ascii=False), row['id']))
+
+    def _backup(self, version):
+        """Keep the queue exactly as it was before a one-time change."""
+        target = self.path.with_name(f'{self.path.stem}.before-v{version}.sqlite3')
         if target.exists():
             return
         source, copy = sqlite3.connect(str(self.path)), sqlite3.connect(str(target))
@@ -196,6 +210,7 @@ class MediaStore:
     def request(self, metadata, directory):
         """Queue an item once; return its id and 'queued', 'active' or 'available'."""
         clean = {key: metadata.get(key) for key in FIELDS}
+        clean['provider'] = clean['provider'] or provider_id(clean['catalog_url'])
         directory = str(Path(directory).expanduser().resolve())
         now = time.time()
         with self.connect() as db:
@@ -222,7 +237,8 @@ class MediaStore:
                 return identity, 'queued'
             # The newest request wins for settings and page address; a corrected title is kept.
             saved = json.loads(job['metadata'])
-            saved.update({key: clean[key] for key in ('catalog_url', 'show_url', 'manager', 'quality', 'speed')
+            saved.update({key: clean[key] for key in ('catalog_url', 'show_url', 'manager', 'quality', 'speed',
+                                                     'subtitles', 'subtitle_video')
                           if clean[key] is not None})
             saved['download_title'] = self._unique_title(db, saved, directory, job['id'])
             payload = json.dumps(saved, ensure_ascii=False)
@@ -334,11 +350,13 @@ class MediaStore:
                 db.execute("DELETE FROM jobs WHERE id=? AND status='completed'", (identity,))
 
     def delete_media(self, identity):
-        """Delete one unchanged managed file, then its library entry."""
+        """Delete one unchanged managed file and its subtitles, then its library entry."""
         row = next((row for row in self.media() if row['id'] == identity), None)
         if row is None or not row['available']:
             raise FileNotFoundError('The file is missing or has changed; it was not deleted.')
         Path(row['path']).unlink()
+        from .subtitles import sidecar
+        sidecar.remove(row['path'])
         self.forget_media([identity])
 
     def library_status(self):

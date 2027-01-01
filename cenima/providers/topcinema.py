@@ -1,24 +1,88 @@
-"""Small provider contract with mirror fallback and health isolation."""
+"""TopCinema. It changes its address often, so switching between mirrors stays in here."""
 
 import threading
+from urllib.parse import unquote
 import time
 from urllib.parse import urlsplit
 
-from .config import MIRROR_DOMAINS
-from .scraper import TopCinemaScraper
+from ..config import MIRROR_DOMAINS
+from ..models import canonical_content_url, is_topcinema_host
+from . import hosts
+from .base import Provider
 
 # Every provider already looks for the working address by itself, so a dead
 # connection must not repeat that for each known mirror.
 TIME_LIMIT = 25.0
 
 
-class ProviderFallback:
+COLLECTIONS = '/movies-collections/'
+
+
+class TopCinema(Provider):
+    id = 'topcinema'
+    name = 'TopCinema'
+    features = frozenset(('latest', 'categories', 'collections', 'address'))
+    about = 'Recent films and series, with Arabic text in the picture'
+    picture_language = 'ar'
+    extra_subtitles = False
+    categories = (
+        ('Top rated movies', '/top-rating-imdb/'),
+        ('Top rated series', '/top-rating-imdb-series/'),
+        ('Movies', '/category/افلام-اجنبي-8/'),
+        ('Movie collections', COLLECTIONS),
+        ('Series', '/category/مسلسلات-اجنبي/'),
+        ('Netflix movies', '/netflix-movies/'),
+        ('Netflix series', '/netflix-series/?cat=7'),
+        ('Asian movies', '/category/افلام-اسيوي/'),
+        ('Asian series', '/category/مسلسلات-اسيوية/'),
+        ('Anime movies', '/category/افلام-انمي-2/'),
+        ('Anime series', '/category/anime-series/'),
+    )
+
     def __init__(self, mirrors=None):
         self.mirrors = list(mirrors or MIRROR_DOMAINS)
         self._providers = {}
         self._lock = threading.Lock()
         self._active = None
         self.failed = set()
+
+    @classmethod
+    def background(cls):
+        """The scraper alone: it finds the working address by itself."""
+        from ..scraper import TopCinemaScraper
+        return TopCinemaScraper()
+
+    @staticmethod
+    def is_anime(details, url=''):
+        text = f"{(details or {}).get('title') or ''} {unquote(str(url or ''))}".lower()
+        return (details or {}).get('type') == 'anime' or any(word in text for word in ('انمي', 'أنمي', '/anime/'))
+
+    @classmethod
+    def owns(cls, url):
+        return canonical_content_url(url).startswith(cls.id + ':')
+
+    @classmethod
+    def accepts_host(cls, host):
+        return is_topcinema_host(host)
+
+    @staticmethod
+    def clean_title(title):
+        from ..scraper import clean_show_title
+        return clean_show_title(title or '')
+
+    @staticmethod
+    def film_name(title):
+        from ..scraper import clean_arabic_title
+        return clean_arabic_title(title or '')
+
+    @staticmethod
+    def burned_language(title, url=''):
+        from ..scraper import burned_language
+        return burned_language(title)
+
+    @staticmethod
+    def prepare(url, server, base_url=''):
+        return hosts.prepare(url, server.get('embed_url'), base_url)
 
     def __getattr__(self, operation):
         if operation.startswith('_'):
@@ -42,6 +106,7 @@ class ProviderFallback:
     def _provider(self, base):
         with self._lock:
             if base not in self._providers:
+                from ..scraper import TopCinemaScraper
                 self._providers[base] = TopCinemaScraper(base_url=base)
             return self._providers[base]
 

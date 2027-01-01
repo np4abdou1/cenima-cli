@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from urllib.parse import urlsplit
 
+from .providers.hosts import needs_context
+
 
 def detected_managers():
     found = {'builtin': None}
@@ -33,7 +35,7 @@ def idm_eligible(url):
     return (parts.scheme in ('http', 'https') and (parts.hostname or '').lower() not in ('localhost', '127.0.0.1', '::1')
             and direct_file(url) and not parts.query
             and not getattr(url, 'headers', {}) and not getattr(url, 'referer', '')
-            and not any(host in (parts.hostname or '') for host in ('vidtube', 'cdn-video', 'serv-stream', 'gamescdn', 'uqload')))
+            and not needs_context(parts.hostname))
 
 
 def send_to_idm(url, directory, title):

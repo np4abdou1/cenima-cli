@@ -14,6 +14,7 @@ from .config import ASCII_ART, COMPLETED_THRESHOLD, GOODBYE_ART, THEMES, __versi
 from .formatting import format_seconds
 from .guide_ui import MENU, OTHER_COMMANDS
 from .models import NavigationOutcome, WatchStatus
+from .providers import DEFAULT, provider_id
 from .search import RecentSearches
 
 
@@ -89,7 +90,9 @@ class HomeScreens:
         info_text.append("\n")
         info_text.append("  Commands\n", style=f"bold {theme['primary']}")
         info_text.append("    /menu       /browse      (start here)\n", style="dim")
-        info_text.append("    /continue   /history     /last-eps   /last-mv\n", style="dim")
+        latest = "     /last-eps   /last-mv" if self._offers('/last-eps') else (
+            "     /popular    /surprise" if self._offers('/popular') else "")
+        info_text.append(f"    /continue   /history{latest}\n", style="dim")
         info_text.append("    /downloads  /library     /watch-later /settings\n", style="dim")
         info_text.append("    /theme      /doctor      /help       exit (Esc)", style="dim")
 
@@ -103,8 +106,10 @@ class HomeScreens:
         if available_height >= 3:
             compact.append(Text(f'{watched_movies} movies · {watched_eps} episodes · {hours} hours watched',
                                 style='dim', no_wrap=True))
-        commands = ['/menu', '/browse', '/continue', '/history', '/last-eps', '/last-mv', '/downloads',
+        commands = ['/menu', '/browse', '/continue', '/history', '/last-eps', '/last-mv',
+                    '/popular', '/best', '/surprise', '/decades', '/downloads',
                     '/library', '/watch-later', '/settings', '/theme', '/doctor', '/help', 'exit']
+        commands = [command for command in commands if self._offers(command)]
         columns = max(1, min(4, cli.CONSOLE.width // 15))
         command_rows = [' '.join(command.ljust(14) for command in commands[i:i + columns]).rstrip()
                         for i in range(0, len(commands), columns)]
@@ -145,7 +150,7 @@ class HomeScreens:
                 cli.CONSOLE.print(line, no_wrap=True, overflow='ellipsis')
             if unfinished:
                 cli.CONSOLE.print('')
-            cli.CONSOLE.print(f"[{theme['primary']}]Search [dim]• movies • series • anime • /menu shows everything[/dim][/{theme['primary']}]",
+            cli.CONSOLE.print(f"[{theme['primary']}]Search {self.source.name} [dim]• /provider changes it • /menu shows everything[/dim][/{theme['primary']}]",
                           no_wrap=True, overflow='ellipsis')
             if self._preference('check_updates'):
                 self.updates.check_in_background()
@@ -191,7 +196,8 @@ class HomeScreens:
             self.search_history = RecentSearches().load() if self._preference('remember_searches') else []
 
     def _unknown_command(self, query):
-        known = [row[0] for row in MENU + OTHER_COMMANDS if row[0].startswith('/') and ' ' not in row[0]]
+        known = [row[0] for row in MENU + OTHER_COMMANDS if row[0].startswith('/') and ' ' not in row[0]
+                 and self._offers(row[0])]
         close = get_close_matches(query.lower().split()[0], known, n=1, cutoff=0.5)
         self.run_fzf(['Back'], title=escape(f'Unknown command: {query}'),
                      subtitle=f"Did you mean {close[0]}? " if close else '/menu lists everything')
@@ -229,7 +235,7 @@ class HomeScreens:
             episode = following['episode_number'] if following else item.episode_number
             label = f" · S{season or '?'}E{episode}" if episode else ""
             state = "next episode" if following else f"{int(item.progress_pct)}% · {format_seconds(item.time_pos)}"
-            lines.append(f"  [bold]/{number}[/] {escape(item.show_title[:50] + label)} [dim]{state}[/]")
+            lines.append(f"  [bold]/{number}[/] {escape(item.show_title[:50] + label)} [dim]{state}[/]{self._from(item.provider)}")
         return ["[dim]Continue watching[/]"] + lines if lines else []
 
     async def _continue_entry(self, entry):
@@ -266,13 +272,14 @@ class HomeScreens:
         catalog = progress.episode_url if progress.episode_number is not None else progress.show_url
         if not catalog:
             if self.run_fzf(['Search for this title', 'Back'], title='Legacy history has no catalog page') == 0:
-                await self.search_and_open(progress.show_title)
+                await self._search_default(progress.show_title)
             return
         metadata['catalog_url'] = catalog
         self._restore_media_context(metadata)
         servers = await self._load_with_retry(
             'Resolving saved title', cli.scraper.fetch_episode_servers,
-            {'url': catalog}, empty_message='Saved title has no available servers.',
+            {'url': catalog, **({} if progress.provider == DEFAULT else {'provider': progress.provider})},
+            empty_message='Saved title has no available servers.',
         )
         if servers:
             async def play(**options):
@@ -287,6 +294,12 @@ class HomeScreens:
             finished = progress.status == WatchStatus.COMPLETED
             await self._play_until_done(play, start_at=0.0 if finished else progress.time_pos)
 
+    async def _search_default(self, title):
+        """Old entries have no page, and the main site moves: find the title there, whatever provider is in use."""
+        if self.source.id == DEFAULT:
+            return await self.search_and_open(title)
+        return await self.search_titles(title, open_exact=True, source=cli.scraper.provider(DEFAULT))
+
     async def show_watch_later(self):
         while True:
             items = self.watch_later.list()
@@ -295,7 +308,8 @@ class HomeScreens:
                 return
             selected = self.run_fzf_objects(
                 items,
-                lambda item: f"{escape(item.get('title') or item.get('show_title') or 'Untitled')} ({item.get('episode_number') or 'Movie'})",
+                lambda item: f"{escape(item.get('title') or item.get('show_title') or 'Untitled')} ({item.get('episode_number') or 'Movie'})"
+                + self._from(item.get('provider') or provider_id(item.get('show_url') or item.get('url'))),
                 prompt="Watch Later ❯ ",
                 title="Watch Later",
                 header="Enter: open · Esc: back",
@@ -325,7 +339,7 @@ class HomeScreens:
             more, items = len(items) > limit, items[:limit]
             entries = items + ([None] if more else [])
             choice = self.run_fzf(
-                [self._history_label(item) if item else '[dim]Show older entries…[/]' for item in entries],
+                [self._history_label(item) + self._from(item.provider) if item else '[dim]Show older entries…[/]' for item in entries],
                 prompt="History ❯ ",
                 title="Recent Watch History",
                 header="Enter: actions · Esc: back",
@@ -352,7 +366,10 @@ class HomeScreens:
             if action == 0:
                 await self.resume_progress(selected)
             elif action == 1:
-                if await self.search_and_open(selected.show_title) == NavigationOutcome.SEARCH:
+                # A search would look for the name on the main site and could open another title.
+                if await (self._search_default(selected.show_title) if selected.provider == DEFAULT else self.show_details_flow(
+                        {'title': selected.show_title, 'url': selected.show_url, 'type': selected.content_type})) \
+                        == NavigationOutcome.SEARCH:
                     return
             elif action == 2:
                 self.history.remove(selected)

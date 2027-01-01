@@ -6,7 +6,7 @@ from rich.markup import escape
 from .formatting import format_seconds
 from .models import NavigationOutcome, PlaybackOutcome, WatchStatus, canonical_content_url
 from .picker import PickerAction
-from .scraper import clean_show_title
+from .providers import item_title
 from .streams import quality_label
 
 
@@ -16,7 +16,7 @@ class TitleScreens:
     async def handle_movie(self, details):
         """The movie page stays open until the user goes back."""
         url = details.get('url') or getattr(self, 'current_show_url', None)
-        title = self.current_show_title or clean_show_title(details.get('title', ''))
+        title = self.current_show_title or item_title(details)
         watch_item = {'title': details.get('title'), 'show_title': self.current_show_title,
                       'show_url': url, 'url': url, 'content_type': 'movie'}
 
@@ -33,38 +33,55 @@ class TitleScreens:
             saved = getattr(self, 'watch_later', None) and self.watch_later.contains(watch_item)
             mark = {'show_title': title, 'show_url': url, 'content_type': 'movie'}
             watched = self._is_watched(mark)
-            action = self.run_fzf(
-                [
-                    f"Play · {quality_label(self._preference('stream_quality'))}",
-                    "Play with another quality",
-                    "Choose server",
-                    f"Download · {quality_label(self._preference('download_quality'))}",
-                    "Download with another quality",
-                    "Remove from Watch Later" if saved else "Add to Watch Later",
-                    "Mark as not watched" if watched else "Mark as watched",
-                    "Open page in browser",
-                    "Back",
-                ],
+            rows = self._play_rows(url) + self._subtitle_row() + [
+                (6, "Remove from Watch Later" if saved else "Add to Watch Later"),
+                (7, "Mark as not watched" if watched else "Mark as watched"),
+                (8, self._page_label(url)),
+                (9, "Back"),
+            ]
+            choice = self.run_fzf(
+                [label for _, label in rows],
                 title=escape(title) + ("  ✓ Watched" if watched else ""), initial_index=index,
                 details=self._title_facts(),
             )
-            if action in (None, 8):
+            action = None if choice is None else rows[choice][0]
+            if action in (None, 9):
                 return NavigationOutcome.BACK
-            index = action
+            index = choice
             if action in (0, 1, 2):
                 await self._play_until_done(play, **({}, {'pick_quality': True}, {'choose_server': True})[action])
             elif action == 3:
                 await self.download_items([details])
             elif action == 4:
                 await self.download_items([details], pick_quality=True)
-            elif action == 6:
-                self.history.set_watched([mark], not watched)
+            elif action == 5:
+                await self.choose_subtitles()
             elif action == 7:
-                self.open_in_browser(url)
+                self.history.set_watched([mark], not watched)
+            elif action == 8:
+                self.show_page(url)
             elif saved:
                 self.watch_later.remove(watch_item)
             else:
                 self.watch_later.add(watch_item)
+
+    def _play_rows(self, url):
+        """(number, label) of the ways to play and download. The user's own files need no server or download."""
+        if self._is_own(url):
+            return [(0, "Play"), (2, "Choose which file to play")]
+        return [
+            (0, f"Play · {quality_label(self._preference('stream_quality'))}"),
+            (1, "Play with another quality"),
+            (2, "Choose server"),
+            (3, f"Download · {quality_label(self._preference('download_quality'))}"),
+            (4, "Download with another quality"),
+        ]
+
+    def _subtitle_row(self, *episode):
+        return [(5, f"Subtitles · {escape(self.subtitle_summary(*episode))}")] if self._takes_subtitles() else []
+
+    def _page_label(self, url):
+        return "Show in folder" if self._is_own(url) else "Open page in browser"
 
     def open_in_browser(self, url):
         """Show the title's page, with its story, where Arabic text displays correctly."""
@@ -92,7 +109,7 @@ class TitleScreens:
                     return (s.get("display_label") or f"Season {s.get('season_number', '?')}") + self._season_mark(s, watched)
 
                 mark_all = {'display_label': 'Mark the whole series as watched, or not watched'}
-                page = {'display_label': 'Open page in browser'}
+                page = {'display_label': self._page_label(getattr(self, 'current_show_url', None))}
                 selected = self.run_fzf_objects(
                     seasons + [mark_all, page],
                     fmt_season,
@@ -117,7 +134,7 @@ class TitleScreens:
                     continue
                 if selected is page:
                     season_index = len(seasons) + 1
-                    self.open_in_browser(getattr(self, 'current_show_url', None))
+                    self.show_page(getattr(self, 'current_show_url', None))
                     continue
                 season_index = seasons.index(selected)
 
@@ -148,6 +165,7 @@ class TitleScreens:
             (i for i, episode in enumerate(episodes) if episode.get("url") == previous_url), 0
         )
 
+        own = self._is_own()
         wanted = canonical_content_url(start_url) if start_url else None
         start = next((episode for episode in episodes
                       if wanted and canonical_content_url(episode.get("url") or "") == wanted), None)
@@ -160,9 +178,10 @@ class TitleScreens:
                 prompt="Episode ❯ ",
                 title=escape(f"{self.current_show_title} — {season_label}"),
                 subtitle=f"{len(episodes)} episodes",
-                header="Enter: play · o: options · w: watched · d: download · m: select several · Esc: back",
+                header="Enter: play · o: options · w: watched · " + (
+                    "" if own else "d: download · m: select several · ") + "Esc: back",
                 initial_index=self.current_episode_index,
-                shortcuts={'d': 'download', 'm': 'batch-download', 'w': 'watched', 'o': 'options'},
+                shortcuts={**({} if own else {'d': 'download', 'm': 'batch-download'}), 'w': 'watched', 'o': 'options'},
                 details=self._title_facts(),
             )
             if selected is None:
@@ -207,26 +226,22 @@ class TitleScreens:
     async def _episode_options(self, episode, season):
         """Actions for one episode; returns playback options, or None when nothing should play."""
         number = self._normalize_episode_number(episode.get('episode_number') or episode.get('display_number'))
-        choice = self.run_fzf(
-            [
-                f"Play · {quality_label(self._preference('stream_quality'))}",
-                "Play with another quality",
-                "Choose server",
-                f"Download · {quality_label(self._preference('download_quality'))}",
-                "Download with another quality",
-                "Mark as watched or not watched",
-                f"Skip intro · {self._intro_summary()}",
-                "Open page in browser",
-                "Back",
-            ],
-            title=escape(f"{self.current_show_title} · Episode {number}"),
-        )
+        rows = self._play_rows(episode.get('url')) + self._subtitle_row(season.get('season_number'), number) + [
+            (6, "Mark as watched or not watched"),
+            (7, f"Skip intro · {self._intro_summary()}"),
+            (8, self._page_label(episode.get('url'))),
+            (9, "Back"),
+        ]
+        choice = self.run_fzf([label for _, label in rows], title=escape(f"{self.current_show_title} · Episode {number}"))
+        choice = None if choice is None else rows[choice][0]
         if choice == 5:
-            self._choose_marks(episode, season)
+            await self.choose_subtitles(season.get('season_number'), number, episode)
         elif choice == 6:
-            self.edit_intro()
+            self._choose_marks(episode, season)
         elif choice == 7:
-            self.open_in_browser(episode.get('url'))
+            await self.edit_intro(season.get('season_number'), number, episode)
+        elif choice == 8:
+            self.show_page(episode.get('url'))
         if choice in (3, 4):
             await self.download_items([episode], season, **({'pick_quality': True} if choice == 4 else {}))
         return {0: {}, 1: {'pick_quality': True}, 2: {'choose_server': True}}.get(choice)
@@ -234,6 +249,7 @@ class TitleScreens:
     async def play_episode(self, episode, season_label, **options):
         episode_num = self._normalize_episode_number(episode.get("episode_number") or episode.get("display_number"))
         episode_title = self._clean_episode_title(episode.get("title", ""), episode_num)
+        self._ask_anime_intros()
         servers = await self._load_with_retry(
             "Loading servers", cli.scraper.fetch_episode_servers, episode,
             empty_message="No streaming servers available for this episode.",
@@ -252,7 +268,7 @@ class TitleScreens:
 
     def _use_title(self, details):
         """Make one title current; its facts are shown above its menus."""
-        self.current_show_title = clean_show_title(details.get("title", "")) or details.get("title", "Untitled")
+        self.current_show_title = item_title(details) or details.get("title", "Untitled")
         self.current_details = details
 
     def _episode_sort_key(self, episode):

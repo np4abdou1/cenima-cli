@@ -53,19 +53,19 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         answers = list(text)
         self.cli.run_fzf = Mock(side_effect=answer)
 
-    def test_library_groups_episodes_in_order_and_offers_to_forget_deleted_files(self):
+    async def test_library_groups_episodes_in_order_and_offers_to_forget_deleted_files(self):
         shown = []
 
         def pick(entries, label, **options):
             shown.append([label(entry) for entry in entries])
             return None
         self.cli.run_fzf_objects = pick
-        self.cli.show_library()
+        await self.cli.show_library()
         text = '\n'.join(shown[0])
         self.assertIn('Show · 2/3 episodes', text)
         self.assertIn('Film · 5 B', text)
         self.assertIn('Remove 1 entries', shown[0][-1])
-        self.cli._show_library_series('show')
+        await self.cli._show_library_series('show')
         self.assertEqual([line.split(' ·')[0] for line in shown[1]], ['Show S01E01', 'Show S01E02', 'Show S01E10'])
         self.assertIn('File deleted', shown[1][1])
 
@@ -78,28 +78,28 @@ class ScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last['download_title'], 'Show S01E10')
         self.assertEqual(self.cli.play_video.call_count, 2)
 
-    def test_deleted_file_can_be_downloaded_again_with_current_preferences(self):
+    async def test_deleted_file_can_be_downloaded_again_with_current_preferences(self):
         self.choose(['Download again', 'Keep browsing'])
         with patch('cenima.download.check_download_tools'):
-            self.cli._show_library_options(self.rows()['Show S01E02'])
+            await self.cli._show_library_options(self.rows()['Show S01E02'])
         job = self.cli._media_store.next_pending()
         self.assertEqual((job['download_title'], job['quality'], job['recover']), ('Show S01E02', '720p', 1))
         self.cli._download_worker.start.assert_called_once()
 
-    def test_deleting_a_file_needs_an_explicit_second_choice(self):
+    async def test_deleting_a_file_needs_an_explicit_second_choice(self):
         path = self.folder / 'Film.mp4'
         for confirmation in (None, 'Keep file'):
             self.choose(['Delete file from disk', confirmation])
-            self.cli._show_library_options(self.rows()['Film'])
+            await self.cli._show_library_options(self.rows()['Film'])
             self.assertTrue(path.exists())
         self.choose(['Delete file from disk', 'Delete permanently'])
-        self.cli._show_library_options(self.rows()['Film'])
+        await self.cli._show_library_options(self.rows()['Film'])
         self.assertFalse(path.exists())
         self.assertNotIn('Film', self.rows())
 
-    def test_removing_from_the_library_keeps_the_file(self):
+    async def test_removing_from_the_library_keeps_the_file(self):
         self.choose(['Remove from library (keep file)'])
-        self.cli._show_library_options(self.rows()['Film'])
+        await self.cli._show_library_options(self.rows()['Film'])
         self.assertTrue((self.folder / 'Film.mp4').exists())
         self.assertNotIn('Film', self.rows())
 

@@ -5,6 +5,7 @@ from urllib.parse import unquote
 from rich.markup import escape
 
 from .models import NavigationOutcome, canonical_content_url
+from .providers import item_title, provider_of
 from .scraper import clean_show_title
 
 
@@ -15,21 +16,23 @@ class SearchScreens:
         """Open the title with exactly this name, or let the user pick from the results."""
         return await self.search_titles(query, open_exact=True)
 
-    async def search_titles(self, query, open_exact=False):
-        """Search, then browse the results until the user goes back."""
+    async def search_titles(self, query, open_exact=False, source=None):
+        """Search, then browse the results until the user goes back. ``source`` is one provider alone."""
         from .search import find_titles, relevance
-        found = await self._load_with_retry(f"Searching for {query}", find_titles, cli.scraper, query)
+        found = await self._load_with_retry(f"Searching for {query}", find_titles,
+                                            source or cli.scraper, query)
         if found is None:
             return NavigationOutcome.BACK
         if not found.results:
-            self.run_fzf(['Back to search'], title=escape(f'No titles match "{query}"'),
-                         subtitle='Check the spelling, or try fewer words')
-            return NavigationOutcome.BACK
+            choice = self.run_fzf(['Back to search'] + ([] if source else ['Try another provider']),
+                                  title=escape(f'No titles match "{query}"'),
+                                  subtitle=f'{(source or self.source).name} · check the spelling, or try fewer words')
+            return await self.search_titles(query) if choice == 1 and self.choose_provider() else NavigationOutcome.BACK
         if open_exact and found.exact:
             exact = [item for item in found.results if relevance(item, query)[0] == 0]
             if len(exact) == 1:
                 return await self.show_details_flow(exact[0])
-        return await self._browse_results(query, found)
+        return await self._browse_results(query, found, source)
 
     @staticmethod
     def _result_label(item):
@@ -51,14 +54,14 @@ class SearchScreens:
             shade = 'red' if 'CAM' in name else 'cyan' if 'BLURAY' in name else 'green' if 'WEB' in name else 'white'
             quality_text = f" [{shade}]· {escape(str(metadata['quality']))}[/]"
         return (f"[{color}]{item['type'].title().ljust(8)}[/]│ "
-                f"{escape(clean_show_title(item['title']))}{year_text}{rating_text}{quality_text}")
+                f"{escape(item_title(item))}{year_text}{rating_text}{quality_text}")
 
-    async def _browse_results(self, query, found):
+    async def _browse_results(self, query, found, source=None):
         from .search import load_more
         position = {'page': 1}
 
         def load(known):
-            fresh, position['page'], more = load_more(cli.scraper, query, known, position['page'])
+            fresh, position['page'], more = load_more(source or cli.scraper, query, known, position['page'])
             return fresh, more
         title = f'Results for "{query}"' if found.exact else f'No exact match for "{query}" · similar titles'
         return await self._browse_titles(found.results, found.more, title, load, 'Esc: back to search')
@@ -174,7 +177,7 @@ class SearchScreens:
     def _fetch_details(show):
         """Extra search pages list single episodes; open the show they belong to."""
         url = show['url']
-        if show.get('type') in ('series', 'anime') and re.search(r'الحلقة|episode', unquote(url), re.I):
+        if 'latest' in provider_of(show).features and show.get('type') in ('series', 'anime') and re.search(r'الحلقة|episode', unquote(url), re.I):
             parent = cli.scraper.get_episode_context({'url': url, 'show_title': clean_show_title(show.get('title', ''))})
             url = (parent or {}).get('show_url') or url
         return cli.scraper.get_show_details(url)

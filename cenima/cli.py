@@ -27,10 +27,13 @@ from .library_ui import LibraryScreens
 from .lists_ui import ListScreens
 from .playback_ui import PlaybackScreens
 from .preferences import PREFERENCES, SETTINGS_VERSION, check, default, load_values
-from .scraper import TopCinemaScraper
+from .provider_ui import ProviderScreens
+from .providers import Catalogue
 from .search_ui import SearchScreens
 from .settings_ui import SettingsScreens
+from .subtitles_ui import SubtitleScreens
 from .titles_ui import TitleScreens
+from .videos_ui import VideoScreens
 
 # Not used here: the screens reach these through this module, so tests can replace them in one place.
 from .health import ServerHealthChecker  # noqa: F401
@@ -40,28 +43,14 @@ from .picker import CustomPrompt, RichPicker  # noqa: F401
 from .streams import quality_options, resolve_stream  # noqa: F401
 
 
-class _LazyScraper:
-    def __init__(self):
-        self._instance = None
-        self._lock = threading.Lock()
-
-    @property
-    def base_url(self):
-        # Drawing the interface must not start a network-backed provider.
-        return self._instance.base_url if self._instance is not None else ''
-
-    def _get_instance(self):
-        with self._lock:
-            if self._instance is None:
-                from .provider import ProviderFallback
-                self._instance = ProviderFallback()
-            return self._instance
-
-    def __getattr__(self, name):
-        return getattr(self._get_instance(), name)
+# Starts a provider on its first request.
+scraper = Catalogue()
 
 
-scraper = _LazyScraper()
+def background_catalogue():
+    """Its own connections, for work that runs beside the screens."""
+    return Catalogue(background=True)
+
 
 CONSOLE = Console()
 logger = logging.getLogger(__name__)
@@ -185,9 +174,11 @@ class Config:
 
 
 class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackScreens,
-                LibraryScreens, DownloadScreens, SettingsScreens, GuideScreens):
+                LibraryScreens, DownloadScreens, SettingsScreens, SubtitleScreens, VideoScreens,
+                ProviderScreens, GuideScreens):
     def __init__(self):
         self.config = Config()
+        scraper.chosen = lambda: self._preference('provider')
         self.history = HistoryManager()
         from .watch_later import WatchLaterStore
         self.watch_later = WatchLaterStore()
@@ -228,12 +219,14 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
         if not hasattr(self, '_download_worker'):
             from .worker import DownloadWorker
             from .notifications import notify
+            self.title_ids, self.subtitle_choices  # Created here, before two threads can ask for them.
             self._download_worker = DownloadWorker(
-                self.media_store, TopCinemaScraper,
+                self.media_store, background_catalogue,
                 notifications_enabled=bool(getattr(self.config, 'notifications', False)),
                 notify=notify,
                 max_concurrent=getattr(self.config, 'download_concurrency', 1),
-                keep_partials=not self._preference('clean_partials'))
+                keep_partials=not self._preference('clean_partials'),
+                subtitles=self.add_download_subtitles)
         return self._download_worker
 
     def _sync_worker_preferences(self):
@@ -299,10 +292,12 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
             '/t': '/last-mv', '/trending': '/last-mv',
             '/theme': '/theme', '/v': '/version', '/help': '/help',
             '/f': '/folder', '/folder': '/folder',
-            '/m': '/menu', '/b': '/browse', '/collection': '/collections', '/version': '/version', '/?': '/help',
+            '/p': '/provider', '/provider': '/provider', '/providers': '/provider', '/decade': '/decades', '/random': '/surprise', '/vi': '/videos', '/videos': '/videos', '/a': '/archive', '/archive': '/archive', '/m': '/menu', '/b': '/browse', '/collection': '/collections', '/version': '/version', '/?': '/help',
         }
         cmd = command_aliases.get(cmd, cmd)
 
+        if not self._offers(cmd) and not self._not_offered(cmd):
+            return True
         if cmd in ('/1', '/2', '/3'):
             entries = self._home_entries()
             position = int(cmd[1]) - 1
@@ -332,6 +327,9 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
         elif cmd in ('/last-eps', '/last-mv'):
             await self.show_latest('episode' if cmd == '/last-eps' else 'movie')
             return True
+        elif cmd in ('/popular', '/best', '/decades', '/surprise'):
+            await self.show_discover(cmd)
+            return True
         elif cmd == '/folder':
             from .storage import open_media_folder
             try:
@@ -350,8 +348,17 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
                 self.run_fzf(['Back'], title='Nothing to continue yet',
                              subtitle='Titles you start appear here · /browse helps you find one')
             return True
+        elif cmd == '/archive':
+            await self.open_provider('archive')
+            return True
+        elif cmd == '/videos':
+            await self.open_provider('folders')
+            return True
+        elif cmd == '/provider':
+            self.choose_provider()
+            return True
         elif cmd == '/library':
-            self.show_library()
+            await self.show_library()
             return True
         elif cmd == '/downloads':
             await self.show_download_queue()
@@ -386,7 +393,7 @@ class CinemaCLI(ListScreens, HomeScreens, SearchScreens, TitleScreens, PlaybackS
     def next_up(self):
         if not hasattr(self, '_next_up'):
             from .next_up import NextUp
-            self._next_up = NextUp(CONFIG_DIR / 'next_up.json', TopCinemaScraper)
+            self._next_up = NextUp(CONFIG_DIR / 'next_up.json', background_catalogue)
         return self._next_up
 
     @property

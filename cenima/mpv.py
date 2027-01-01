@@ -396,6 +396,29 @@ class StreamProxy:
 
 
 
+class Companions:
+    """Several helpers beside one playback; a failing one does not stop the others."""
+
+    def __init__(self, *helpers):
+        self.helpers = helpers
+
+    def _tell(self, event, *args):
+        for helper in self.helpers:
+            try:
+                getattr(helper, event)(*args)
+            except Exception:
+                logger.warning("Player extra failed", exc_info=True)
+
+    def connected(self, player):
+        self._tell('connected', player)
+
+    def position(self, player, seconds):
+        self._tell('position', player, seconds)
+
+    def message(self, player, args):
+        self._tell('message', player, args)
+
+
 class MpvWatcher(threading.Thread):
     """Polls mpv JSON IPC properties in the background, exposing the latest state."""
 
@@ -468,6 +491,7 @@ def run_mpv_monitored(
     subtitle_language: Optional[str] = None,
     local_file: bool = False,
     companion=None,
+    second_language: str = "",
 ) -> Tuple[int, MpvState]:
     """Launch mpv with IPC monitoring enabled and return exit code and final MpvState."""
     import subprocess
@@ -478,6 +502,7 @@ def run_mpv_monitored(
     request_headers = dict(getattr(url, "headers", {}) or {})
     request_headers.update(headers or {})
     source_referer = getattr(url, "referer", None)
+    use_proxy = getattr(url, "use_proxy", False)
     try:
         if local_file:
             path = Path(url).expanduser().resolve(strict=True)
@@ -498,7 +523,7 @@ def run_mpv_monitored(
     cmd = ["mpv", f"--input-ipc-server={sock_path}", "--no-terminal"]
     if subtitle_language:
         from .subtitles import mpv_subtitle_args
-        cmd.extend(mpv_subtitle_args(subtitle_language))
+        cmd.extend(mpv_subtitle_args(subtitle_language, second_language))
 
     if title:
         cmd.append(f"--title={title}")
@@ -506,37 +531,10 @@ def run_mpv_monitored(
     if start_time > 5.0:
         cmd.append(f"--start={int(start_time)}")
 
-    # Extract or infer headers and referrer
+    # The provider already completed the link; nothing is guessed from its host here.
     lower_headers = {key.lower(): value for key, value in request_headers.items()}
     req_referer = referer or source_referer or lower_headers.get("referer")
     req_ua = lower_headers.get("user-agent")
-
-    # Detect VidTube specifically (requires specific referer and a real browser UA to prevent 403 / TLS drops)
-    is_vidtube = any(k in str(url).lower() for k in ["cdn-video", "serv-stream", "vidtube"]) or \
-                 bool(req_referer and any(k in req_referer.lower() for k in ["vidtube", "cdn-video"]))
-
-    # Detect UpDown specifically (gamescdn.online requires Referer: https://updown.cam/ to prevent 403 Forbidden)
-    is_updown = any(k in str(url).lower() for k in ["gamescdn", "updown"]) or \
-                bool(req_referer and "updown" in req_referer.lower())
-
-    # Detect Uqload specifically
-    is_uqload = "uqload" in str(url).lower() or bool(req_referer and "uqload" in req_referer.lower())
-
-    if is_vidtube:
-        if not req_referer or not any(k in req_referer.lower() for k in ["vidtube", "down.vidtube.one"]):
-            req_referer = "https://down.vidtube.one/"
-        if not req_ua:
-            req_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    elif is_updown:
-        if not req_referer or "updown" not in req_referer.lower():
-            req_referer = "https://updown.cam/"
-        if not req_ua:
-            req_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    elif is_uqload:
-        if not req_referer:
-            req_referer = "https://uqload.net/"
-        if not req_ua:
-            req_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
     if extra_args:
         cmd.extend(extra_args)
@@ -544,14 +542,13 @@ def run_mpv_monitored(
     # Fast start optimizations: skip external yt-dlp probing on direct streams
     cmd.append("--ytdl=no")
 
-    # VidTube servers enforce TLS browser fingerprint checks; route through local StreamProxy
     proxy = None
     watcher = MpvWatcher(sock_path, poll_interval=0.5)
     watcher.companion = companion
     proc = None
     try:
         extra_headers = any(key not in ('referer', 'user-agent') for key in lower_headers)
-        if not local_file and (is_vidtube or extra_headers):
+        if not local_file and (use_proxy or extra_headers):
             proxy = StreamProxy(target_url=str(url), referer=req_referer,
                                 user_agent=req_ua, headers=request_headers)
             play_url = proxy.start()

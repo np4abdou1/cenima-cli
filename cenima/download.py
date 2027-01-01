@@ -384,13 +384,15 @@ async def download_catalog_item(scraper, item, directory, title, on_progress=Non
     Queue records contain catalog pages only. Never cache a signed stream as a job.
     Each transfer retains its own host/path partial directory.
     """
-    from .processor import ServerProcessor, StreamURL
+    from .processor import ServerProcessor
+    from .providers import prepare_stream
     quality = item.get('quality') or 'best'
     attempts = 0
     reasons = []
     failures = []
     for refresh in range(2):
-        servers = await asyncio.to_thread(scraper.fetch_episode_servers, {"url": item["url"]})
+        servers = await asyncio.to_thread(scraper.fetch_episode_servers,
+            {key: item[key] for key in ("url", "provider") if item.get(key)})
         for server in order_servers(servers or [], quality):
             try:
                 if on_progress:
@@ -412,13 +414,7 @@ async def download_catalog_item(scraper, item, directory, title, on_progress=Non
                         return DownloadResult(None)
                     if on_progress:
                         on_progress('IDM ineligible (HLS, headers or signed URL); using built-in transfer')
-                if not getattr(video, "referer", ""):
-                    address = str(video).lower()
-                    referer = ("https://down.vidtube.one/" if any(key in address for key in
-                        ("vidtube", "cdn-video", "serv-stream")) else
-                        "https://updown.cam/" if "gamescdn" in address or "updown" in address else
-                        "https://uqload.net/" if "uqload" in address else server.get("embed_url") or scraper.base_url)
-                    video = StreamURL(str(video), referer, getattr(video, "headers", {}))
+                video = prepare_stream(video, server, scraper.base_url)
                 attempts += 1
                 return await download_stream(video, directory, title, item["url"], on_progress, manager=manager,
                                              quality=quality,

@@ -7,7 +7,6 @@ import socket
 from typing import List, Optional
 from urllib.parse import urlparse
 
-from .models import is_topcinema_host
 from .config import __version__
 from .history import HistoryManager
 from .models import (
@@ -19,17 +18,16 @@ from .models import (
     StreamSource,
     WatchProgress,
 )
-from .scraper import TopCinemaScraper, clean_show_title
+from .providers import PROVIDERS, Catalogue, item_title, prepare_stream, provider_id
+from .streams import is_vidtube
 
-_scraper: Optional[TopCinemaScraper] = None
+_catalogue = Catalogue(background=True)
 history_manager = HistoryManager()
 
 
-def get_scraper() -> TopCinemaScraper:
-    global _scraper
-    if _scraper is None:
-        _scraper = TopCinemaScraper()
-    return _scraper
+def get_scraper(url: Optional[str] = None):
+    """The provider of a page, or the default one."""
+    return _catalogue.provider(provider_id(url))
 
 
 def _is_blocked_ip(ip_str: str) -> bool:
@@ -44,7 +42,7 @@ def _is_blocked_ip(ip_str: str) -> bool:
     )
 
 
-def validate_external_url(url: str, require_topcinema: bool = False, resolve_dns: bool = True) -> str:
+def validate_external_url(url: str, require_provider: bool = False, resolve_dns: bool = True) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Invalid URL: must be an http or https URL with a hostname")
@@ -53,8 +51,8 @@ def validate_external_url(url: str, require_topcinema: bool = False, resolve_dns
     if host == "localhost" or host.endswith((".local", ".internal")):
         raise ValueError("Private or local hostnames are not allowed")
 
-    if require_topcinema and not is_topcinema_host(host):
-        raise ValueError("URL must belong to a TopCinema domain")
+    if require_provider and not any(provider.accepts_host(host) for provider in PROVIDERS):
+        raise ValueError("URL must belong to a supported site")
 
     try:
         if _is_blocked_ip(host):
@@ -78,7 +76,7 @@ def validate_external_url(url: str, require_topcinema: bool = False, resolve_dns
 def transform_search_result(res: dict) -> SearchResult:
     meta = res.get("metadata", {})
     return SearchResult(
-        title=clean_show_title(res["title"]),
+        title=item_title(res),
         original_title=res["title"],
         url=res["url"],
         type=res["type"],
@@ -104,7 +102,7 @@ app = None
 if HAS_FASTAPI:
     app = FastAPI(
         title="Cenima CLI API",
-        description="REST API for TopCinema browsing and streaming",
+        description="REST API for browsing and streaming",
         version=__version__,
     )
 
@@ -123,9 +121,9 @@ if HAS_FASTAPI:
         allow_headers=["*"],
     )
 
-    def _ensure_safe_url(url: str, require_topcinema: bool = False) -> str:
+    def _ensure_safe_url(url: str, require_provider: bool = False) -> str:
         try:
-            return validate_external_url(url, require_topcinema=require_topcinema)
+            return validate_external_url(url, require_provider=require_provider)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -145,8 +143,8 @@ if HAS_FASTAPI:
 
     @app.get("/show/details", response_model=ShowDetails)
     async def get_show_details(url: str = Query(..., alias="url")):
-        safe_url = _ensure_safe_url(url, require_topcinema=True)
-        scraper = get_scraper()
+        safe_url = _ensure_safe_url(url, require_provider=True)
+        scraper = get_scraper(safe_url)
         details = await run_in_threadpool(scraper.get_show_details, safe_url)
 
         if not details:
@@ -165,7 +163,7 @@ if HAS_FASTAPI:
         ]
 
         raw_title = details.get("title") or ""
-        clean_title = clean_show_title(raw_title)
+        clean_title = item_title(details)
 
         return ShowDetails(
             title=clean_title,
@@ -184,8 +182,8 @@ if HAS_FASTAPI:
 
     @app.get("/season/episodes", response_model=List[Episode])
     async def get_season_episodes(url: str = Query(...)):
-        safe_url = _ensure_safe_url(url, require_topcinema=True)
-        scraper = get_scraper()
+        safe_url = _ensure_safe_url(url, require_provider=True)
+        scraper = get_scraper(safe_url)
         season_dummy = {"url": safe_url}
         episodes = await run_in_threadpool(scraper.fetch_season_episodes, season_dummy)
 
@@ -208,8 +206,8 @@ if HAS_FASTAPI:
     async def resolve_stream(
         url: str = Query(..., description="Episode/Movie watch URL"),
     ):
-        safe_url = _ensure_safe_url(url, require_topcinema=True)
-        scraper = get_scraper()
+        safe_url = _ensure_safe_url(url, require_provider=True)
+        scraper = get_scraper(safe_url)
         content_dummy = {"url": safe_url}
 
         servers = await run_in_threadpool(scraper.fetch_episode_servers, content_dummy)
@@ -217,9 +215,7 @@ if HAS_FASTAPI:
             raise HTTPException(status_code=404, detail="No servers found")
 
         def _is_vidtube(srv: dict) -> bool:
-            embed = str(srv.get("embed_url") or "").lower()
-            name = str(srv.get("name") or "").lower()
-            return any(k in embed for k in ("vidtube", "cdn-video", "serv-stream")) or "videotube" in name
+            return is_vidtube(srv) or "videotube" in str(srv.get("name") or "").lower()
 
         ordered_servers = sorted(servers, key=lambda s: (0 if _is_vidtube(s) else 1))
 
@@ -241,23 +237,14 @@ if HAS_FASTAPI:
         if not selected or not video_url:
             raise HTTPException(status_code=404, detail="Could not extract a direct video URL")
 
-        referer = getattr(video_url, "referer", None) or selected.get("embed_url") or scraper.base_url
-        ua = getattr(video_url, "headers", {}).get("User-Agent") or scraper.session.headers.get(
+        session = getattr(scraper, "session", None)
+        ua = getattr(video_url, "headers", {}).get("User-Agent") or getattr(session, "headers", {}).get(
             "User-Agent", "Mozilla/5.0"
         )
+        stream = prepare_stream(video_url, {**selected, "provider": provider_id(safe_url)}, scraper.base_url)
+        referer = stream.referer
 
-        is_vidtube = any(
-            k in str(video_url).lower() for k in ["cdn-video", "serv-stream", "vidtube"]
-        ) or bool(referer and any(k in str(referer).lower() for k in ["vidtube", "cdn-video"]))
-
-        if is_vidtube:
-            if not referer or not any(k in str(referer).lower() for k in ["vidtube", "down.vidtube.one"]):
-                referer = "https://down.vidtube.one/"
-            if not ua:
-                ua = (
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
+        if stream.use_proxy:
             mpv_arguments = [
                 "mpv",
                 f"--referrer={referer}",
@@ -284,7 +271,7 @@ if HAS_FASTAPI:
 
     @app.get("/vidtube/extract")
     async def extract_direct(url: str = Query(...)):
-        safe_url = _ensure_safe_url(url, require_topcinema=False)
+        safe_url = _ensure_safe_url(url, require_provider=False)
         scraper = get_scraper()
         video_url = await run_in_threadpool(scraper.vidtube_processor.extract, safe_url)
         if not video_url:

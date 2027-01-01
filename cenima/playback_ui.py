@@ -12,9 +12,10 @@ from .formatting import format_seconds
 from .health import LIVE, OFFLINE, SLOW
 from .models import NavigationOutcome, PlaybackOutcome, WatchStatus
 from .preferences import player_args
+from .providers import prepare_stream
 from .streams import (
     ResolvedStream, can_play, height_of, is_fresh, pick_height, rank_servers, server_heights,
-    server_name, stream_referer,
+    server_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,14 +33,15 @@ class PlaybackScreens:
             self.run_fzf(['Back'], title='Nothing to play',
                          subtitle='This title only lists file hosts that cannot be streamed.')
             return PlaybackOutcome.CANCELLED
-        if pick_quality or (quality is None and self._preference('ask_stream_quality')):
+        own = self._is_own()
+        if not own and (pick_quality or (quality is None and self._preference('ask_stream_quality'))):
             quality = await self._choose_quality(playable, "Playback quality",
                                                  quality or self._preference('stream_quality'))
             if quality is None:
                 return PlaybackOutcome.CANCELLED
         quality = quality or self._preference('stream_quality')
         # Known links are only used right after a check; otherwise each server is resolved when its turn comes.
-        if choose_server or not self._preference('auto_server'):
+        if choose_server or not (own or self._preference('auto_server')):
             server = await self._choose_server(playable, title_context, quality)
             if server is None:
                 return PlaybackOutcome.CANCELLED
@@ -101,10 +103,12 @@ class PlaybackScreens:
         if actual and height_of(quality) and stream.height != height_of(quality):
             message = f"{quality} is not available · playing {message}"
         self._now_playing = message
+        url = prepare_stream(stream.url, stream.server, cli.scraper.base_url)
         result = self.play_video(
-            stream.url,
-            referer=stream_referer(stream.url, stream.server, cli.scraper.base_url),
+            url,
+            referer=url.referer,
             title=title,
+            **({'local_file': True} if self._is_own() else {}),
             start_at=start_at,
             **details,
         )
@@ -141,8 +145,8 @@ class PlaybackScreens:
             lambda server: f"{states.get(server.get('health'), states[OFFLINE])} "
                            f"{escape(str(server.get('name') or 'Server').lstrip('⚡ '))}",
             prompt="Server ❯ ",
-            title="Select Streaming Server",
-            subtitle=escape(f"{online} of {len(servers)} online · {title_context}"),
+            title="Select a file" if self._is_own() else "Select Streaming Server",
+            subtitle=escape(title_context if self._is_own() else f"{online} of {len(servers)} online · {title_context}"),
         )
 
     def play_video(
@@ -197,11 +201,29 @@ class PlaybackScreens:
         companion, show_url = None, getattr(self, "current_show_url", None)
         if ep_num is not None and show_url:
             from .intro import IntroSkipper
-            companion = IntroSkipper(self.intros, show_url, self._preference('skip_intro'))
+            companion = IntroSkipper(self.intros, show_url, self._preference('skip_intro'),
+                                     self.intro_finder(season_num, ep_num))
             if self.intros.empty:
                 self.log("In the player: F6 where the intro starts, F7 where it ends. Later episodes skip it.")
                 playing = " · ".join(part for part in (playing, "F6 / F7: mark the intro") if part)
-        extra_args = player_args(self.config, local_file)
+        beside = []
+        if local_file and self._is_own():
+            beside, loader = self.own_file_subtitles(url, season_num, ep_num)
+        elif local_file:
+            beside, loader = self.saved_subtitles(url, season_num, ep_num)
+        else:
+            loader = self.subtitle_loader(season_num, ep_num)
+        if loader is not None:
+            from .mpv import Companions
+            companion = Companions(companion, loader) if companion else loader
+        # The user's own mpv options come later, so they win.
+        extra_args = beside + player_args(self.config, local_file)
+        if any(option.startswith('--sid=') for option in beside):
+            # Picked for this very video, so it wins over "off" for the show or for every video.
+            extra_args = [option for option in extra_args if option != '--sid=no']
+        elif self._subtitles_off():
+            extra_args.append('--sid=no')
+        second = self._preference('subtitle_second_language')
         if playing:
             extra_args.insert(0, f"--osd-playing-msg={playing}")
 
@@ -214,6 +236,7 @@ class PlaybackScreens:
             local_file=local_file,
             extra_args=extra_args,
             companion=companion,
+            **({"second_language": second} if second else {}),
         )
 
         if mpv_state and mpv_state.time_pos:
@@ -319,6 +342,8 @@ class PlaybackScreens:
             return []
         at, quality = format_seconds(position), self._last_playback.get('quality')
         same = {'start_at': position, 'quality': quality}
+        if self._is_own():
+            return [(f"Continue from {at}", same)]
         return [(f"Continue from {at}", same),
                 (f"Change quality · continue from {at}", {**same, 'pick_quality': True}),
                 (f"Change server · continue from {at}", {**same, 'choose_server': True})]

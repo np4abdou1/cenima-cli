@@ -11,7 +11,7 @@ from .picker import PickerAction
 class LibraryScreens:
     """Mixed into CinemaCLI."""
 
-    def show_library(self):
+    async def show_library(self):
         index = 0
         while True:
             rows = self.media_store.media()
@@ -50,15 +50,15 @@ class LibraryScreens:
                 self._forget_library_entries(selected['forget'])
             elif 'episodes' in selected:
                 if options:
-                    self._show_series_options(selected)
+                    await self._show_series_options(selected)
                 else:
-                    self._show_library_series(selected['key'])
+                    await self._show_library_series(selected['key'])
             elif options or not selected['available']:
-                self._show_library_options(selected)
+                await self._show_library_options(selected)
             else:
                 self._play_library_item(selected)
 
-    def _show_library_series(self, key):
+    async def _show_library_series(self, key):
         index = None
         while True:
             show = next((entry for entry in self._library_entries(self.media_store.media())
@@ -90,7 +90,7 @@ class LibraryScreens:
                 return
             index = episodes.index(selected)
             if options or not selected['available']:
-                self._show_library_options(selected)
+                await self._show_library_options(selected)
             else:
                 last = self._play_library_item(selected, episodes)
                 index = episodes.index(last)
@@ -121,9 +121,11 @@ class LibraryScreens:
                 return row
             row = following
 
-    def _show_library_options(self, row):
+    async def _show_library_options(self, row):
         from .storage import show_in_folder
-        actions = (['Play', 'Show in folder', 'Delete file from disk'] if row['available']
+        from .subtitles.sidecar import beside
+        actions = (['Play'] + (['Subtitles'] if self._takes_subtitles(row.get('catalog_url') or row.get('show_url')) else [])
+                   + ['Show in folder', 'Delete file from disk'] if row['available']
                    else ['Download again'])
         # A disconnected drive can come back, so forgetting it needs the explicit action below.
         actions += ['Remove from library (keep file)' if row.get('state') != 'missing' else 'Remove from library', 'Back']
@@ -136,6 +138,8 @@ class LibraryScreens:
         try:
             if action == 'Play':
                 self._play_library_item(row)
+            elif action == 'Subtitles':
+                await self.library_subtitles(row)
             elif action == 'Show in folder':
                 show_in_folder(row['path'])
             elif action == 'Download again':
@@ -143,24 +147,28 @@ class LibraryScreens:
             elif action == 'Delete file from disk':
                 if self.run_fzf(['Keep file', f"Delete permanently ({format_size(row.get('bytes'))})"],
                                 title=f"Delete {escape(row['download_title'])}?",
-                                subtitle='This cannot be undone.') == 1:
+                                subtitle=('Its subtitle files are deleted too. ' if beside(row['path']) else '')
+                                + 'This cannot be undone.') == 1:
                     self.media_store.delete_media(row['id'])
             elif action.startswith('Remove from library'):
                 self.media_store.forget_media([row['id']])
         except (OSError, ValueError) as exc:
             self.run_fzf(['Back'], title='Action could not complete', subtitle=str(exc))
 
-    def _show_series_options(self, show):
+    async def _show_series_options(self, show):
         absent = [row for row in show['episodes'] if not row['available']]
         deleted = [row['id'] for row in absent if row.get('state') == 'missing']
-        actions = (['Open episodes']
+        ready = [row for row in show['episodes'] if row['available']]
+        actions = (['Open episodes'] + (['Find subtitles for all episodes'] if ready and self._takes_subtitles(ready[0].get('catalog_url')) else [])
                    + ([f'Download {len(absent)} unavailable episodes again'] if absent else [])
                    + ([f'Remove {len(deleted)} entries whose files were deleted'] if deleted else [])
                    + ['Back'])
         choice = self.run_fzf(actions, title=escape(show['group']))
         action = actions[choice] if isinstance(choice, int) else 'Back'
         if action == 'Open episodes':
-            self._show_library_series(show['key'])
+            await self._show_library_series(show['key'])
+        elif action.startswith('Find subtitles'):
+            await self.series_subtitles(show['group'], ready)
         elif action.startswith('Download'):
             self._download_again(absent)
         elif action.startswith('Remove'):

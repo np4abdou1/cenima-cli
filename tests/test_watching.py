@@ -212,7 +212,7 @@ def test_intro_menu(app):
     season_of(app)
     app.ask_text = Mock(side_effect=['nonsense', '0:45-2:15'])
     screens = answer(app, 'Type', 'Back', 'Type', 'Only when', 'Forget', 'Back')
-    app.edit_intro()
+    asyncio.run(app.edit_intro())
     assert screens[1].title == 'The intro was not saved'
     assert '0:45 to 2:15 · automatically' in screens[3].subtitle and 'only when' in screens[4].subtitle
     assert app.intros.get(SHOW) is None

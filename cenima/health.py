@@ -12,6 +12,7 @@ Probing is expensive, so verdicts are cached per embed URL and shared by every
 picker in the process.
 """
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -174,12 +175,17 @@ class ServerHealthChecker:
 
     def probe(self, server: Dict[str, Any]) -> Dict[str, Any]:
         """Annotate one server dict with ``health``, ``is_live`` and ``video_url``."""
-        url = server.get("embed_url") or ""
+        direct = server.get('video_url') if not server.get('embed_url') else None
+        url = direct or server.get("embed_url") or ""
         cached = _cache_get((url, self.quality), self.ttl)
-        if cached is not None:
+        if direct and not str(direct).startswith('http'):
+            # A file on this computer: looking again costs nothing, and its disk may be gone.
+            checked_at, verdict, stream = time.time(), LIVE if os.path.isfile(direct) else OFFLINE, direct
+        elif cached is not None:
             checked_at, verdict, stream = cached
         else:
-            verdict, stream = self._probe(url)
+            verdict, stream = (self._verify_stream(direct, direct, self._processor()), direct) if direct \
+                else self._probe(url)
             checked_at = _cache_put((url, self.quality), verdict, stream)
         server["checked_at"] = checked_at
 

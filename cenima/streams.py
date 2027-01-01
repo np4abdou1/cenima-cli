@@ -7,11 +7,11 @@ from urllib.parse import urlparse
 
 from .health import DEAD_HOST_MARKERS, OFFLINE, ServerHealthChecker
 from .processor import ServerProcessor, StreamURL
+from .providers.hosts import VIDTUBE
 
 QUALITIES = ('best', '1080p', '720p', '480p', '240p')
 # Older releases also offered 360p, which the site does not have.
 ACCEPTED_QUALITIES = QUALITIES + ('360p',)
-VIDTUBE_HOSTS = ('vidtube', 'cdn-video', 'serv-stream')
 FRESH_SECONDS = 60  # Signed links expire, so an older one is resolved again.
 
 
@@ -43,7 +43,7 @@ def can_play(server):
 
 def is_vidtube(server):
     host = (urlparse(str(server.get('embed_url') or '')).hostname or '').lower()
-    return any(marker in host for marker in VIDTUBE_HOSTS)
+    return any(marker in host for marker in VIDTUBE)
 
 
 def quality_distance(height, wanted):
@@ -98,7 +98,7 @@ def quality_options(servers, referer=None):
     for server in filter(can_play, servers):
         if not is_vidtube(server):
             for height in server_heights(server):
-                add(height, server)
+                add(height, server, server.get('size') or '')
             continue
         processor = ServerProcessor()
         try:
@@ -124,19 +124,6 @@ class ResolvedStream:
     server: dict
 
 
-def stream_referer(url, server, fallback=''):
-    if getattr(url, 'referer', ''):
-        return url.referer
-    address = str(url).lower()
-    if any(key in address for key in VIDTUBE_HOSTS):
-        return 'https://down.vidtube.one/'
-    if 'gamescdn' in address or 'updown' in address:
-        return 'https://updown.cam/'
-    if 'uqload' in address:
-        return 'https://uqload.net/'
-    return server.get('embed_url') or fallback
-
-
 def resolve_stream(server, quality='best', referer=None):
     """A fresh, checked link for one server, or None when it cannot deliver."""
     checker = ServerHealthChecker(referer=referer)
@@ -155,5 +142,7 @@ def resolve_stream(server, quality='best', referer=None):
 
 
 def is_fresh(server):
+    if server.get('video_url') and not server.get('embed_url'):
+        return True  # A plain file: nothing to resolve, and its address does not expire.
     checked = server.get('checked_at')
     return bool(server.get('video_url')) and (checked is None or time.time() - checked < FRESH_SECONDS)
